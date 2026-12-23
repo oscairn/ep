@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Oscairn EP's engine: struck tines, reeds and strings, a pickup for each note, and the preamp they share.
+//!
+//! `no_std`, and nothing here allocates, locks or waits. [`Engine::render`] adds no latency but the 11 half samples of
+//! the filter that takes the pickups' doubled rate back to one. No denormal number is ever kept, so the caller need not
+//! set the processor to flush them.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod model;
+mod preamp;
+mod voice;
+
+pub use model::{Kind, Mode, Model, Thump, MODES};
+use preamp::{Mechanics, Preamp};
+use voice::{Pickup, State, Strike, Voice};
+
+/// The most notes that sound at once.
+pub const MAX_POLYPHONY: usize = 64;
+/// Room for that many, and for the ones they replace to fade.
+const VOICES: usize = MAX_POLYPHONY + 16;
+/// The engine works in runs of at most this many frames.
+pub(crate) const CHUNK: usize = 32;
+
+/// A note's address, as the host gave it. -1 in any field is "any" where a note is looked up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub id: i32,
+    pub port: i16,
+    pub channel: i16,
+    pub key: i16,
+}
+
+impl Note {
+    fn matches(&self, other: &Note) -> bool {
+        let same = |a: i32, b: i32| a == -1 || b == -1 || a == b;
+        let short = |a: i16, b: i16| same(a.into(), b.into());
+        same(self.id, other.id) && short(self.port, other.port) && short(self.channel, other.channel) && short(self.key, other.key)
+    }
+}
+
+/// What the player sets. Those of the strike (`kind` to `velocity`) apply from the next note, the others at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub kind: Kind,
+    /// 0 to 1; 0.5 is the model's own, as for every setting from 0 to 1 here but drive, noise and tremolo.
+    pub hardness: f32,
+    pub bell: f32,
+    pub decay: f32,
+    /// How much velocity matters: 0 plays every note alike.
+    pub velocity: f32,
+    pub pickup_distance: f32,
+    pub pickup_symmetry: f32,
+    pub damper: f32,
+    /// 0: none.
+    pub noise: f32,
+    /// dB.
+    pub bass: f32,
+    pub treble: f32,
+    /// 0: clean.
+    pub drive: f32,
+    pub tremolo_depth: f32,
+    /// Hz.
+    pub tremolo_rate: f32,
+    pub tremolo_stereo: bool,
+    /// dB.
+    pub level: f32,
+    pub polyphony: usize,
+}
+
+pub struct Engine {
+    rate: f32,
+    settings: Settings,
+    built_in: [Model; 3],
+    installed: Option<Model>,
+    voices: [Voice; VOICES],
+    /// Counts the changes to what a voice's modes are made with.
+    stamp: u32,
+    pickup: Pickup,
+    /// How far the pedal lifts the dampers: 0 to 1.
+    lift: f32,
+    mechanics: Mechanics,
+    preamp: Preamp,
+}
+
+/// Where the pickup's settings put it.
+fn pickup(s: &Settings) -> Pickup {
+    Pickup { reach: libm::powf(8.0, 0.5 - s.pickup_distance), offset: 0.1 + 1.8 * s.pickup_symmetry }
+}
+
+impl Engine {
+    /// The most notes that can end in one run.
+    pub const VOICES: usize = VOICES;
+
+    pub fn new(rate: f32, settings: Settings) -> Engine {
+        Engine {
+            rate,
+            settings,
+            built_in: Kind::ALL.map(Model::built_in),
+            installed: None,
+            voices: [Voice::FREE; VOICES],
+            stamp: 0,
+            pickup: pickup(&settings),
+            lift: 0.0,
+            mechanics: Mechanics::new(rate),
+            preamp: Preamp::new(rate),
+        }
+    }
+
+    /// Ends every note at once and puts the pedal up. The settings and the model stay.
+    pub fn reset(&mut self) {
+        self.voices = [Voice::FREE; VOICES];
+        self.lift = 0.0;
+        self.pickup = pickup(&self.settings);
+        self.mechanics = Mechanics::new(self.rate);
+        self.preamp = Preamp::new(self.rate);
+    }
+
+    pub fn set(&mut self, s: Settings) {
+        let old = core::mem::replace(&mut self.settings, s);
+        if (old.kind, old.bell, old.decay) != (s.kind, s.bell, s.decay) {
+            self.stamp = self.stamp.wrapping_add(1);
+        }
+    }
+
+    /// The model for its Type; the others, and every one with None, play the built-in. From the next note.
+    pub fn set_model(&mut self, model: Option<Model>) {
+        self.installed = model;
+        self.stamp = self.stamp.wrapping_add(1);
+    }
+
+    fn model(&self) -> Model {
+        self.installed.filter(|m| m.kind == self.settings.kind).unwrap_or(self.built_in[self.settings.kind as usize])
+    }
+
+    /// `ended` is given each note that is over: here the one whose string this strikes again.
+    pub fn note_on(&mut self, note: Note, velocity: f32, mut ended: impl FnMut(Note)) {
+        if self.quiet() {
+            // Nothing is heard to glide.
+            self.pickup = pickup(&self.settings);
+        }
+        let model = self.model();
+        let s = &self.settings;
+        let strike = Strike {
+            velocity: libm::powf(velocity.clamp(0.0, 1.0), 2.4 * s.velocity),
+            hardness: s.hardness,
+            bell: libm::powf(8.0, 2.0 * s.bell - 1.0) * (4.0 * s.bell).min(1.0),
+            decay: libm::powf(4.0, 2.0 * s.decay - 1.0),
+        };
+        let string = Note { id: -1, ..note };
+        let mut again = None;
+        for (i, v) in self.voices.iter_mut().enumerate() {
+            if v.state == State::Sounding && v.note.matches(&string) {
+                if v.stamp == self.stamp && again.is_none() {
+                    again = Some(i);
+                } else {
+                    v.fade_out(self.rate);
+                }
+            }
+        }
+        if let Some(i) = again {
+            let v = &mut self.voices[i];
+            ended(v.note);
+            v.note = note;
+            v.held = true;
+            v.set_damper(0.0);
+            v.strike(&model, strike, self.rate);
+            return;
+        }
+        self.limit(self.settings.polyphony.clamp(1, MAX_POLYPHONY) - 1);
+        // With 16 to fade there is a free voice unless a burst of notes comes within 4 ms: then the quietest is cut.
+        let i = self.voices.iter().position(|v| v.state == State::Free).or_else(|| self.quietest(|v| v.state == State::Fading));
+        let Some(v) = i.map(|i| &mut self.voices[i]) else { return };
+        if v.state != State::Free {
+            ended(v.note);
+        }
+        v.start(note, self.stamp, &model, strike, self.rate);
+        v.strike(&model, strike, self.rate);
+    }
+
+    /// Fades notes out until at most `keep` sound: released ones first, the quietest first.
+    fn limit(&mut self, keep: usize) {
+        for _ in keep..self.voices.iter().filter(|v| v.state == State::Sounding).count() {
+            let next = self.quietest(|v| v.state == State::Sounding && !v.held).or_else(|| self.quietest(|v| v.state == State::Sounding));
+            if let Some(i) = next {
+                self.voices[i].fade_out(self.rate);
+            }
+        }
+    }
+
+    fn quietest(&self, of: impl Fn(&Voice) -> bool) -> Option<usize> {
+        let of = self.voices.iter().enumerate().filter(|(_, v)| of(v));
+        of.min_by(|(_, a), (_, b)| a.swing.total_cmp(&b.swing)).map(|(i, _)| i)
+    }
+
+    /// `velocity` is the key's speed on its way up; 0, which most keyboards send, is an even one.
+    pub fn note_off(&mut self, note: Note, velocity: f32) {
+        let mut landed = 0.0f32;
+        for v in self.voices.iter_mut().filter(|v| v.state == State::Sounding && v.held && v.note.matches(&note)) {
+            v.held = false;
+            landed += 1.0;
+        }
+        let speed = if velocity > 0.0 { 0.5 + velocity.min(1.0) } else { 1.0 };
+        self.land(libm::sqrtf(landed) * speed * (1.0 - self.lift));
+    }
+
+    /// Ends a note now, in a few milliseconds.
+    pub fn choke(&mut self, note: Note) {
+        for v in self.voices.iter_mut().filter(|v| v.note.matches(&note)) {
+            v.fade_out(self.rate);
+        }
+    }
+
+    /// The sustain pedal, 0 to 1. Between, the dampers rest lightly; pressed again, it catches what still sounds.
+    pub fn pedal(&mut self, position: f32) {
+        let lift = ((position - 0.3) / 0.4).clamp(0.0, 1.0);
+        let released = self.voices.iter().filter(|v| v.state == State::Sounding && !v.held).count() as f32;
+        // The dampers of the notes it held land together.
+        self.land(libm::sqrtf(released) * (self.lift - lift).max(0.0));
+        self.lift = lift;
+    }
+
+    fn land(&mut self, strength: f32) {
+        let level = strength * 2.0 * self.settings.noise * self.model().thump.level;
+        if level > 0.0 {
+            self.mechanics.land(level);
+        }
+    }
+
+    /// Nothing sounds, and nothing will until a note comes.
+    pub fn quiet(&self) -> bool {
+        self.preamp.rested && self.mechanics.quiet() && self.sounding() == 0
+    }
+
+    /// The voices in use, those fading included.
+    pub fn sounding(&self) -> usize {
+        self.voices.iter().filter(|v| v.state != State::Free).count()
+    }
+
+    /// Renders into both sides, replacing what they hold. `ended` is given each note that is over.
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(Note)) {
+        self.limit(self.settings.polyphony.clamp(1, MAX_POLYPHONY));
+        let thump = self.model().thump;
+        let damp_rate = libm::powf(4.0, 1.0 - 2.0 * self.settings.damper);
+        for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+            if self.quiet() {
+                left.fill(0.0);
+                right.fill(0.0);
+                continue;
+            }
+            let n = left.len();
+            let to = pickup(&self.settings);
+            let near = (n as f32 / (0.02 * self.rate)).min(1.0);
+            self.pickup.reach += (to.reach - self.pickup.reach) * near;
+            self.pickup.offset += (to.offset - self.pickup.offset) * near;
+
+            let mut bus = [0.0f32; 2 * CHUNK];
+            let bus = &mut bus[..2 * n];
+            let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
+            for v in self.voices.iter_mut().filter(|v| v.state != State::Free) {
+                v.set_damper(if v.held { 0.0 } else { up });
+                if v.render(bus, self.pickup) {
+                    v.state = State::Free;
+                    ended(v.note);
+                }
+            }
+            let mut noise = [0.0f32; CHUNK];
+            self.mechanics.run(&thump, &mut noise[..n]);
+            self.preamp.run(bus, &noise, &self.settings, left, right);
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            kind: Kind::Tine,
+            hardness: 0.5,
+            bell: 0.5,
+            decay: 0.5,
+            velocity: 0.5,
+            pickup_distance: 0.5,
+            pickup_symmetry: 0.5,
+            damper: 0.5,
+            noise: 0.5,
+            bass: 0.0,
+            treble: 0.0,
+            drive: 0.0,
+            tremolo_depth: 0.0,
+            tremolo_rate: 5.0,
+            tremolo_stereo: true,
+            level: 0.0,
+            polyphony: MAX_POLYPHONY,
+        }
+    }
+}

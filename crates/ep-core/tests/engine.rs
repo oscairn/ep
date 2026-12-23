@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The engine, by what it sounds like.
+
+use oscairn_ep_core::{Engine, Kind, Note, Settings, MAX_POLYPHONY};
+use std::f64::consts::TAU;
+
+const RATE: f32 = 48000.0;
+
+fn note(key: i16) -> Note {
+    Note { id: i32::from(key), port: 0, channel: 0, key }
+}
+
+struct Rig {
+    engine: Engine,
+    ended: Vec<i32>,
+}
+
+impl Rig {
+    fn new(settings: Settings) -> Rig {
+        Rig { engine: Engine::new(RATE, settings), ended: Vec::new() }
+    }
+    fn on(&mut self, key: i16, velocity: f32) {
+        let ended = &mut self.ended;
+        self.engine.note_on(note(key), velocity, |n| ended.push(n.id));
+    }
+    /// Renders in blocks of 128 frames.
+    fn stereo(&mut self, seconds: f32) -> (Vec<f32>, Vec<f32>) {
+        let frames = (seconds * RATE) as usize;
+        let (mut left, mut right) = (vec![9.0; frames], vec![9.0; frames]);
+        for (l, r) in left.chunks_mut(128).zip(right.chunks_mut(128)) {
+            let ended = &mut self.ended;
+            self.engine.render(l, r, |n| ended.push(n.id));
+        }
+        assert!(left.iter().chain(&right).all(|x| x.is_finite() && !x.is_subnormal()));
+        (left, right)
+    }
+    fn play(&mut self, seconds: f32) -> Vec<f32> {
+        self.stereo(seconds).0
+    }
+}
+
+fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt()
+}
+
+fn peak(x: &[f32]) -> f32 {
+    x.iter().fold(0.0, |m, x| m.max(x.abs()))
+}
+
+/// The steepest step from one sample to the next: a click is steeper than the sound around it.
+fn slope(x: &[f32]) -> f32 {
+    x.windows(2).fold(0.0, |m, w| m.max((w[1] - w[0]).abs()))
+}
+
+/// The level of one frequency under a Hann window.
+fn partial(x: &[f32], hz: f64) -> f64 {
+    let n = x.len() as f64;
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, &x) in x.iter().enumerate() {
+        let i = i as f64;
+        let y = f64::from(x) * (0.5 - 0.5 * (TAU * i / n).cos());
+        let at = TAU * hz * i / f64::from(RATE);
+        re += y * at.cos();
+        im += y * at.sin();
+    }
+    re.hypot(im) * 4.0 / n
+}
+
+fn hz(key: i16) -> f64 {
+    440.0 * 2f64.powf((f64::from(key) - 69.0) / 12.0)
+}
+
+fn of(kind: Kind) -> Settings {
+    Settings { kind, noise: 0.0, ..Settings::default() }
+}
+
+#[test]
+fn every_type_sounds_in_tune_and_dies_away_to_silence() {
+    for kind in Kind::ALL {
+        for key in [21, 45, 60, 84, 108] {
+            let mut rig = Rig::new(of(kind));
+            rig.on(key, 0.8);
+            // A quarter tone at the lowest key is under 1 Hz: that takes seconds to tell.
+            let x = rig.play(if key < 40 { 4.0 } else { 1.0 });
+            assert!((0.02..1.0).contains(&peak(&x)), "{kind:?} {key}: peak {}", peak(&x));
+            // The note's own frequency (or its octave: a hard strike's flux peaks twice a turn) stands out between
+            // its neighbors a quarter tone away.
+            let x = &x[2400..];
+            let near = |f: f64| (partial(x, f * hz(key)), partial(x, 2.0 * f * hz(key)));
+            let (here, sharp, flat) = (near(1.0), near(1.0293), near(0.9715));
+            assert!(here.0 > 4.0 * sharp.0.max(flat.0) && here.1 > 4.0 * sharp.1.max(flat.1), "{kind:?} {key}: {here:?} {sharp:?} {flat:?}");
+            rig.engine.note_off(note(key), 0.0);
+            rig.play(2.0);
+            assert_eq!(rig.ended, [i32::from(key)], "{kind:?} {key}");
+            assert!(rig.engine.quiet(), "{kind:?} {key}");
+            assert_eq!(peak(&rig.play(0.1)), 0.0);
+        }
+    }
+}
+
+#[test]
+fn the_types_differ() {
+    let tail = |kind| {
+        let mut rig = Rig::new(of(kind));
+        rig.on(48, 0.8);
+        let x = rig.play(3.0);
+        rms(&x[130_000..]) / rms(&x[..4800])
+    };
+    let [tine, reed, clavinet] = Kind::ALL.map(tail);
+    assert!(tine > 4.0 * reed && tine > 4.0 * clavinet, "{tine} {reed} {clavinet}");
+}
+
+/// How much of a note is above its fundamental.
+fn brightness(settings: Settings, key: i16, velocity: f32) -> f64 {
+    let mut rig = Rig::new(settings);
+    rig.on(key, velocity);
+    let x = &rig.play(0.25)[480..];
+    let harmonics: f64 = (2..=9).map(|h| partial(x, f64::from(h) * hz(key)).powi(2)).sum();
+    harmonics.sqrt() / partial(x, hz(key))
+}
+
+#[test]
+fn a_harder_strike_is_louder_and_barks() {
+    for kind in Kind::ALL {
+        let mut before = 0.0;
+        for step in 1..=127 {
+            let mut rig = Rig::new(of(kind));
+            rig.on(52, step as f32 / 127.0);
+            let now = rms(&rig.play(0.2));
+            assert!(now > before, "{kind:?}: velocity {step} is no louder than the one below");
+            before = now;
+        }
+    }
+    for (kind, times) in [(Kind::Tine, 10.0), (Kind::Reed, 4.0)] {
+        let [soft, middle, hard] = [0.2, 0.6, 1.0].map(|v| brightness(of(kind), 45, v));
+        assert!(soft < middle && middle < hard && hard > times * soft, "{kind:?}: {soft} {middle} {hard}");
+    }
+}
+
+#[test]
+fn the_pickup_sets_the_bark_and_the_octave() {
+    let at = |distance, symmetry| brightness(Settings { pickup_distance: distance, pickup_symmetry: symmetry, ..of(Kind::Tine) }, 45, 0.7);
+    assert!(at(0.1, 0.5) > 1.5 * at(0.5, 0.5) && at(0.5, 0.5) > 1.5 * at(0.9, 0.5), "a close pickup barks more");
+    // On the tine's axis the flux peaks twice a turn: the octave is what is left.
+    assert!(at(0.5, 0.0) > 3.0 * at(0.5, 0.5), "a centered pickup hears the octave");
+}
+
+#[test]
+fn bell_and_hardness_bring_out_the_upper_modes() {
+    let bell = |bell, hardness| {
+        let mut rig = Rig::new(Settings { bell, hardness, ..of(Kind::Tine) });
+        rig.on(60, 0.5);
+        let x = &rig.play(0.2)[480..];
+        partial(x, 6.52 * hz(60)) / partial(x, hz(60))
+    };
+    assert!(bell(1.0, 0.5) > 3.0 * bell(0.5, 0.5) && bell(0.5, 0.5) > 3.0 * bell(0.2, 0.5));
+    assert!(bell(0.5, 0.9) > 1.2 * bell(0.5, 0.5) && bell(0.5, 0.5) > 1.2 * bell(0.5, 0.1));
+}
+
+/// The level a note has left half a second after its key came up, over what it had.
+fn left_over(pedal: impl Fn(&mut Rig)) -> f32 {
+    let mut rig = Rig::new(of(Kind::Tine));
+    rig.on(50, 0.7);
+    let before = rms(&rig.play(0.2)[4800..]);
+    pedal(&mut rig);
+    rig.play(0.5);
+    rms(&rig.play(0.1)) / before
+}
+
+#[test]
+fn the_pedal_holds_halves_and_catches() {
+    let off = |rig: &mut Rig| rig.engine.note_off(note(50), 0.0);
+    let held = left_over(|_| ());
+    let pedaled = left_over(|rig| {
+        rig.engine.pedal(1.0);
+        off(rig);
+    });
+    let half = left_over(|rig| {
+        rig.engine.pedal(0.55);
+        off(rig);
+    });
+    let caught = left_over(|rig| {
+        off(rig);
+        rig.play(0.03);
+        rig.engine.pedal(1.0);
+    });
+    let released = left_over(|rig| {
+        rig.engine.pedal(1.0);
+        off(rig);
+        rig.engine.pedal(0.0);
+    });
+    let damped = left_over(off);
+    assert!((pedaled / held - 1.0).abs() < 1e-3, "{pedaled} {held}");
+    assert!(half < 0.8 * pedaled && half > 10.0 * damped, "{pedaled} {half} {damped}");
+    assert!(caught < pedaled && caught > 100.0 * damped, "{caught} {damped}");
+    assert!(released < 1e-3 && damped < 1e-3, "{released} {damped}");
+}
+
+#[test]
+fn the_damper_is_heard_landing_and_only_then() {
+    // What the key-off noise adds in the 50 ms after the key comes up.
+    let thump = |kind, noise, pedal| {
+        let play = |noise| {
+            let mut rig = Rig::new(Settings { noise, ..of(kind) });
+            rig.on(60, 0.5);
+            rig.engine.pedal(pedal);
+            rig.play(0.2);
+            rig.engine.note_off(note(60), 0.0);
+            rig.play(0.05)
+        };
+        let difference: Vec<f32> = play(noise).iter().zip(play(0.0)).map(|(a, b)| a - b).collect();
+        peak(&difference)
+    };
+    for kind in Kind::ALL {
+        assert!(thump(kind, 0.5, 0.0) > 0.01, "{kind:?}: {}", thump(kind, 0.5, 0.0));
+        assert!(thump(kind, 1.0, 0.0) > 1.5 * thump(kind, 0.5, 0.0), "{kind:?}");
+        assert_eq!(thump(kind, 1.0, 1.0), 0.0, "{kind:?}: the pedal holds the damper off");
+    }
+}
+
+#[test]
+fn the_tremolo_pans_in_stereo_and_pulses_in_mono() {
+    let play = |stereo, depth| {
+        let mut rig = Rig::new(Settings { tremolo_depth: depth, tremolo_rate: 4.0, tremolo_stereo: stereo, ..of(Kind::Tine) });
+        rig.on(60, 0.7);
+        let (left, right) = rig.stereo(1.0);
+        // The level in 20 ms windows.
+        let level = |x: &[f32]| x[9600..].chunks(960).map(rms).collect::<Vec<_>>();
+        (level(&left), level(&right))
+    };
+    let (left, right) = play(false, 1.0);
+    assert_eq!(left, right);
+    let swing = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(*x)) / x.iter().fold(9.0f32, |m, x| m.min(*x));
+    assert!(swing(&left) > 5.0);
+    let (left, right) = play(true, 1.0);
+    let ratio: Vec<f32> = left.iter().zip(&right).map(|(l, r)| l / r).collect();
+    assert!(ratio.iter().any(|r| *r > 5.0) && ratio.iter().any(|r| *r < 0.2), "{ratio:?}");
+    let (left, right) = play(true, 0.0);
+    assert_eq!(left, right);
+    // The note's own decay.
+    assert!(swing(&left) < 3.0);
+}
+
+#[test]
+fn the_tone_controls_and_the_drive_work() {
+    let play = |change: fn(&mut Settings)| {
+        let mut s = of(Kind::Tine);
+        change(&mut s);
+        let mut rig = Rig::new(s);
+        rig.on(40, 0.8);
+        rig.play(0.5)[4800..].to_vec()
+    };
+    let (low, high) = (hz(40), 50.0 * hz(40));
+    let plain = play(|_| ());
+    assert!(partial(&play(|s| s.bass = 12.0), low) > 2.5 * partial(&plain, low));
+    assert!(partial(&play(|s| s.bass = -12.0), low) < 0.5 * partial(&plain, low));
+    assert!(partial(&play(|s| s.treble = 12.0), high) > 1.8 * partial(&plain, high));
+    assert!(partial(&play(|s| s.treble = -12.0), high) < 0.6 * partial(&plain, high));
+    let driven = play(|s| s.drive = 0.8);
+    let crest = |x: &[f32]| peak(x) / rms(x);
+    assert!(crest(&driven) < 0.9 * crest(&plain) && peak(&driven) < 1.0, "{} {}", crest(&driven), crest(&plain));
+    assert!((rms(&play(|s| s.level = -6.0)) / rms(&plain) - 0.501).abs() < 0.01);
+}
+
+#[test]
+fn stealing_moving_the_pickup_and_ending_make_no_click() {
+    for kind in Kind::ALL {
+        let start = || {
+            let mut rig = Rig::new(Settings { polyphony: 1, ..of(kind) });
+            rig.on(40, 0.7);
+            rig.play(0.5);
+            rig
+        };
+        let steepest = slope(&start().play(0.05));
+        let quiet = |what: &str, act: fn(&mut Rig)| {
+            let mut rig = start();
+            let last = rig.play(0.01)[479];
+            act(&mut rig);
+            let mut x = vec![last];
+            x.extend(rig.play(0.05));
+            assert!(slope(&x) < 1.6 * steepest, "{kind:?}: {what}: {} over {steepest}", slope(&x));
+        };
+        quiet("a stolen note", |rig| rig.on(64, 0.02));
+        quiet("a choked note", |rig| rig.engine.choke(note(40)));
+        quiet("a key coming up", |rig| rig.engine.note_off(note(40), 0.0));
+        quiet("the same key, softly", |rig| rig.on(40, 0.02));
+    }
+    // Every setting that sounding notes follow, thrown from one end to the other.
+    let low = Settings { pickup_distance: 1.0, pickup_symmetry: 0.0, bass: -6.0, treble: -6.0, level: -6.0, ..of(Kind::Tine) };
+    let high = Settings { pickup_distance: 0.2, pickup_symmetry: 1.0, bass: 6.0, treble: 6.0, level: 0.0, drive: 0.5, tremolo_depth: 0.8, ..low };
+    let mut rig = Rig::new(high);
+    rig.on(45, 0.7);
+    let settled = slope(&rig.play(0.5)[4800..]);
+    for s in [low, high, low, high] {
+        rig.engine.set(s);
+        let x = rig.play(0.1);
+        assert!(slope(&x) < 1.6 * settled, "{} over {settled}", slope(&x));
+    }
+}
+
+#[test]
+fn notes_are_given_up_in_order_and_every_one_ends_once() {
+    let mut rig = Rig::new(Settings { polyphony: 4, ..of(Kind::Tine) });
+    rig.engine.pedal(1.0);
+    for key in [40, 45, 50, 55] {
+        rig.on(key, 0.8);
+    }
+    rig.engine.note_off(note(50), 0.0);
+    rig.play(0.1);
+    rig.on(60, 0.8);
+    rig.play(0.01);
+    assert_eq!(rig.ended, [50], "the released note goes before the held ones");
+    rig.engine.set(Settings { polyphony: 2, ..of(Kind::Tine) });
+    rig.play(0.01);
+    assert_eq!(rig.engine.sounding(), 2, "a lower limit applies to what sounds");
+
+    // More notes at one instant than there are voices.
+    let mut rig = Rig::new(of(Kind::Reed));
+    let mut sent = Vec::new();
+    for i in 0..300 {
+        let n = Note { id: 1000 + i, port: 0, channel: 0, key: (i % 128) as i16 };
+        let ended = &mut rig.ended;
+        rig.engine.note_on(n, 0.9, |n| ended.push(n.id));
+        sent.push(n.id);
+    }
+    rig.play(0.01);
+    assert_eq!(rig.engine.sounding(), MAX_POLYPHONY);
+    rig.engine.note_off(Note { id: -1, port: -1, channel: -1, key: -1 }, 0.0);
+    rig.play(3.0);
+    rig.ended.sort_unstable();
+    assert_eq!(rig.ended, sent);
+    assert!(rig.engine.quiet());
+}
+
+#[test]
+fn a_new_type_leaves_the_sounding_note_alone() {
+    let play = |change: bool| {
+        let mut rig = Rig::new(of(Kind::Tine));
+        rig.on(50, 0.7);
+        rig.play(0.1);
+        if change {
+            rig.engine.set(of(Kind::Reed));
+        }
+        rig.play(0.2)
+    };
+    assert_eq!(play(true), play(false));
+}
+
+#[test]
+fn a_pitch_is_the_same_at_every_rate_and_a_block_size_changes_nothing() {
+    for rate in [44100.0f32, 96000.0] {
+        let mut engine = Engine::new(rate, of(Kind::Tine));
+        engine.note_on(note(69), 0.5, |_| ());
+        let (mut left, mut right) = (vec![0.0; rate as usize], vec![0.0; rate as usize]);
+        engine.render(&mut left, &mut right, |_| ());
+        // `partial` counts in cycles of 48 kHz.
+        let at = |f: f64| partial(&left[4800..], f * f64::from(RATE / rate));
+        assert!(at(440.0) > 20.0 * at(445.0).max(at(435.0)), "{rate}");
+    }
+    let render = |size: usize| {
+        let mut engine = Engine::new(RATE, Settings::default());
+        engine.note_on(note(60), 0.8, |_| ());
+        let (mut left, mut right) = (vec![0.0; 9600], vec![0.0; 9600]);
+        for (l, r) in left.chunks_mut(size).zip(right.chunks_mut(size)) {
+            engine.render(l, r, |_| ());
+        }
+        left
+    };
+    assert_eq!(render(9600), render(128));
+}
+
+#[test]
+fn nothing_the_player_does_breaks_it() {
+    let mut seed = 1u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n
+    };
+    let mut rig = Rig::new(Settings::default());
+    for _ in 0..6000 {
+        let key = next(128) as i16;
+        match next(8) {
+            0..=2 => rig.on(key, next(128) as f32 / 127.0),
+            3..=4 => rig.engine.note_off(Note { id: -1, ..note(key) }, next(2) as f32),
+            5 => rig.engine.pedal(next(128) as f32 / 127.0),
+            6 => rig.engine.choke(Note { id: -1, ..note(key) }),
+            _ => {
+                let mut unit = || next(5) as f32 / 4.0;
+                let s = Settings {
+                    hardness: unit(),
+                    bell: unit(),
+                    decay: unit(),
+                    velocity: unit(),
+                    pickup_distance: unit(),
+                    pickup_symmetry: unit(),
+                    damper: unit(),
+                    noise: unit(),
+                    drive: unit(),
+                    bass: 30.0 * unit() - 15.0,
+                    treble: 30.0 * unit() - 15.0,
+                    tremolo_depth: unit(),
+                    tremolo_rate: 0.1 + 11.0 * unit(),
+                    tremolo_stereo: unit() > 0.5,
+                    level: 12.0 * unit(),
+                    kind: Kind::ALL[next(3) as usize],
+                    polyphony: 1 + next(64) as usize,
+                };
+                rig.engine.set(s);
+            }
+        }
+        let frames = 1 + next(200) as usize;
+        let (mut left, mut right) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        rig.engine.render(&mut left, &mut right, |_| ());
+        // Loud at +15 dB of everything, but bounded, and never a denormal or worse.
+        assert!(left.iter().chain(&right).all(|x| x.abs() < 1000.0 && !x.is_subnormal()));
+    }
+    rig.engine.reset();
+    assert!(rig.engine.quiet());
+}
