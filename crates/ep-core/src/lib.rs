@@ -66,6 +66,8 @@ pub struct Settings {
     /// dB.
     pub level: f32,
     pub polyphony: usize,
+    /// Semitones, 0 to 24.
+    pub pitch_bend_range: f32,
 }
 
 pub struct Engine {
@@ -79,8 +81,14 @@ pub struct Engine {
     /// The Type of the last note struck (used for preamp/speaker voicing so changing Type leaves sounding notes alone).
     active_kind: Kind,
     pickup: Pickup,
-    /// How far the pedal lifts the dampers: 0 to 1.
+    /// How far the sustain pedal lifts the dampers: 0 to 1.
     lift: f32,
+    /// Whether the sostenuto pedal (CC 66) is currently held down.
+    sostenuto: bool,
+    /// Normalized pitch wheel position: -1 to +1.
+    pitch_bend: f32,
+    /// Host voice-budget cap (0: no cap beyond `settings.polyphony`).
+    voice_limit: usize,
     mechanics: Mechanics,
     preamp: Preamp,
 }
@@ -105,15 +113,20 @@ impl Engine {
             active_kind: settings.kind,
             pickup: pickup(&settings),
             lift: 0.0,
+            sostenuto: false,
+            pitch_bend: 0.0,
+            voice_limit: 0,
             mechanics: Mechanics::new(rate),
             preamp: Preamp::new(rate),
         }
     }
 
-    /// Ends every note at once and puts the pedal up. The settings and the model stay.
+    /// Ends every note at once and puts the pedals up. The settings and the model stay.
     pub fn reset(&mut self) {
         self.voices = [Voice::FREE; VOICES];
         self.lift = 0.0;
+        self.sostenuto = false;
+        self.pitch_bend = 0.0;
         self.active_kind = self.settings.kind;
         self.pickup = pickup(&self.settings);
         self.mechanics = Mechanics::new(self.rate);
@@ -168,25 +181,39 @@ impl Engine {
             ended(v.note);
             v.note = note;
             v.held = true;
+            v.note_tuning = 0.0;
+            v.volume_target = 1.0;
             v.set_damper(0.0);
             v.strike(&model, strike, self.rate);
             return;
         }
-        self.limit(self.settings.polyphony.clamp(1, MAX_POLYPHONY) - 1);
+        self.limit(self.effective_polyphony() - 1);
         // With 16 to fade there is a free voice unless a burst of notes comes within 4 ms: then the quietest is cut.
         let i = self.voices.iter().position(|v| v.state == State::Free).or_else(|| self.quietest(|v| v.state == State::Fading));
         let Some(v) = i.map(|i| &mut self.voices[i]) else { return };
         if v.state != State::Free {
             ended(v.note);
         }
-        v.start(note, self.stamp, &model, strike, self.rate);
+        let pitch_semitones = self.pitch_bend * self.settings.pitch_bend_range;
+        v.start(note, self.stamp, &model, strike, pitch_semitones, self.rate);
         v.strike(&model, strike, self.rate);
     }
 
-    /// Fades notes out until at most `keep` sound: released ones first, the quietest first.
+    fn effective_polyphony(&self) -> usize {
+        let cap = if self.voice_limit == 0 { MAX_POLYPHONY } else { self.voice_limit.min(MAX_POLYPHONY) };
+        self.settings.polyphony.min(cap).clamp(1, MAX_POLYPHONY)
+    }
+
+    /// Sets a host voice-budget limit (0: no cap beyond `settings.polyphony`), fading excess voices.
+    pub fn set_voice_limit(&mut self, limit: usize) {
+        self.voice_limit = limit;
+        self.limit(self.effective_polyphony());
+    }
+
+    /// Fades notes out until at most `keep` sound: released unlatched ones first, the quietest first.
     fn limit(&mut self, keep: usize) {
         for _ in keep..self.voices.iter().filter(|v| v.state == State::Sounding).count() {
-            let next = self.quietest(|v| v.state == State::Sounding && !v.held).or_else(|| self.quietest(|v| v.state == State::Sounding));
+            let next = self.quietest(|v| v.state == State::Sounding && !v.held && !v.sostenuto).or_else(|| self.quietest(|v| v.state == State::Sounding));
             if let Some(i) = next {
                 self.voices[i].fade_out(self.rate);
             }
@@ -203,8 +230,10 @@ impl Engine {
         let mut energy = 0.0f32;
         for v in self.voices.iter_mut().filter(|v| v.state == State::Sounding && v.held && v.note.matches(&note)) {
             v.held = false;
-            let w = 0.25 + 0.75 * v.swing.min(1.0);
-            energy += w * w;
+            if !v.sostenuto {
+                let w = 0.25 + 0.75 * v.swing.min(1.0);
+                energy += w * w;
+            }
         }
         let speed = if velocity > 0.0 { 0.5 + velocity.min(1.0) } else { 1.0 };
         self.land(libm::sqrtf(energy) * speed * (1.0 - self.lift));
@@ -217,17 +246,63 @@ impl Engine {
         }
     }
 
-    /// The sustain pedal, 0 to 1. Between, the dampers rest lightly; pressed again, it catches what still sounds.
+    /// The sustain pedal (CC 64), 0 to 1. Between, the dampers rest lightly; pressed again, it catches what still sounds.
     pub fn pedal(&mut self, position: f32) {
         let lift = ((position - 0.3) / 0.4).clamp(0.0, 1.0);
         let mut energy = 0.0f32;
-        for v in self.voices.iter().filter(|v| v.state == State::Sounding && !v.held) {
+        for v in self.voices.iter().filter(|v| v.state == State::Sounding && !v.held && !v.sostenuto) {
             let w = 0.25 + 0.75 * v.swing.min(1.0);
             energy += w * w;
         }
         // The dampers of the notes it held land together.
         self.land(libm::sqrtf(energy) * (self.lift - lift).max(0.0));
         self.lift = lift;
+    }
+
+    /// The sostenuto pedal (CC 66): latches keys currently held when pressed, without latching newly struck notes.
+    pub fn sostenuto(&mut self, down: bool) {
+        if down && !self.sostenuto {
+            for v in self.voices.iter_mut().filter(|v| v.state == State::Sounding && v.held) {
+                v.sostenuto = true;
+            }
+        } else if !down && self.sostenuto {
+            let mut energy = 0.0f32;
+            for v in self.voices.iter_mut().filter(|v| v.state == State::Sounding && v.sostenuto) {
+                v.sostenuto = false;
+                if !v.held {
+                    let w = 0.25 + 0.75 * v.swing.min(1.0);
+                    energy += w * w;
+                }
+            }
+            self.land(libm::sqrtf(energy) * (1.0 - self.lift));
+        }
+        self.sostenuto = down;
+    }
+
+    /// Normalized pitch wheel position: -1 to +1.
+    pub fn pitch_bend(&mut self, bend: f32) {
+        self.pitch_bend = bend.clamp(-1.0, 1.0);
+    }
+
+    /// Per-note tuning offset in semitones (`CLAP_NOTE_EXPRESSION_TUNING`).
+    pub fn set_note_tuning(&mut self, note: Note, semitones: f32) {
+        let semitones = semitones.clamp(-120.0, 120.0);
+        for v in self.voices.iter_mut().filter(|v| v.state != State::Free && v.note.matches(&note)) {
+            v.note_tuning = semitones;
+        }
+    }
+
+    /// Per-note linear gain (`CLAP_NOTE_EXPRESSION_VOLUME`).
+    pub fn set_note_volume(&mut self, note: Note, volume: f32) {
+        let volume = volume.clamp(0.0, 4.0);
+        for v in self.voices.iter_mut().filter(|v| v.state != State::Free && v.note.matches(&note)) {
+            v.volume_target = volume;
+        }
+    }
+
+    /// Every sounding voice (fading included): its note and current loudness estimate.
+    pub fn active_notes(&self) -> impl Iterator<Item = (Note, f32)> + '_ {
+        self.voices.iter().filter(|v| v.state != State::Free).map(|v| (v.note, v.loudness()))
     }
 
     fn land(&mut self, strength: f32) {
@@ -249,9 +324,10 @@ impl Engine {
 
     /// Renders into both sides, replacing what they hold. `ended` is given each note that is over.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(Note)) {
-        self.limit(self.settings.polyphony.clamp(1, MAX_POLYPHONY));
+        self.limit(self.effective_polyphony());
         let thump = self.model().thump;
         let damp_rate = libm::powf(4.0, 1.0 - 2.0 * self.settings.damper);
+        let bend_semitones = self.pitch_bend * self.settings.pitch_bend_range;
         for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
             if self.quiet() {
                 left.fill(0.0);
@@ -267,11 +343,14 @@ impl Engine {
             let mut bus = [0.0f32; 2 * CHUNK];
             let bus = &mut bus[..2 * n];
             let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
-            let damp_near = (n as f32 / (0.005 * self.rate)).min(1.0);
+            let smooth = (n as f32 / (0.005 * self.rate)).min(1.0);
             for v in self.voices.iter_mut().filter(|v| v.state != State::Free) {
-                let target = if v.held { 0.0 } else { up };
-                let next = v.damper() + (target - v.damper()) * damp_near;
+                let target = if v.held || v.sostenuto { 0.0 } else { up };
+                let next = v.damper() + (target - v.damper()) * smooth;
                 v.set_damper(if libm::fabsf(target - next) < 1e-4 { target } else { next });
+                let pitch_target = bend_semitones + v.note_tuning;
+                let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
+                v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
                 if v.render(bus, self.pickup) {
                     v.state = State::Free;
                     ended(v.note);
@@ -304,6 +383,7 @@ impl Default for Settings {
             tremolo_stereo: true,
             level: 0.0,
             polyphony: MAX_POLYPHONY,
+            pitch_bend_range: 2.0,
         }
     }
 }

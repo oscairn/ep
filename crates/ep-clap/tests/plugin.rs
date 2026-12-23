@@ -102,7 +102,16 @@ fn the_audio_thread_never_allocates() {
     let mut h = harness();
     let mut out = [vec![0.0f32; 128], vec![0.0f32; 128]];
     let mut events: Vec<Send> = (0..90).map(|i| Send::NoteOn { time: i, id: i as i32, key: 20 + i as i16, velocity: 0.9 }).collect();
-    events.extend([param(TYPE_PARAM, 2.0), param(14, 0.7), param(4, 9.0), Send::Midi { time: 127, data: [0xb0, 64, 127] }]);
+    events.extend([
+        param(TYPE_PARAM, 2.0),
+        param(14, 0.7),
+        param(4, 9.0),
+        param(18, 12.0),
+        Send::Midi { time: 120, data: [0xe0, 0x7f, 0x7f] },
+        Send::Midi { time: 124, data: [0xb0, 66, 127] },
+        Send::Midi { time: 127, data: [0xb0, 64, 127] },
+        Send::Volume { time: 127, id: 0, key: 20, value: 0.5 },
+    ]);
     let before = CALLS.get();
     for i in 0..200 {
         h.process(&mut [], &mut out, if i % 50 == 0 { &events } else { &[] });
@@ -151,7 +160,8 @@ fn the_parameters_are_permanent() {
         (16, "Tremolo Rate", 0.1, 12.0, 5.0),
         (17, "Tremolo Mode", 0.0, 1.0, 1.0),
     ];
-    assert_eq!(now, first);
+    assert_eq!(&now[..first.len()], first);
+    assert_eq!(&now[first.len()..], [(18, "Pitch Bend Range", 0.0, 24.0, 2.0)]);
     assert_eq!(Ep::PARAMS[0].labels, ["Tine", "Reed", "Clavinet"]);
 }
 
@@ -597,14 +607,138 @@ fn saved_test_states_open_and_sound() {
             let mut h = harness();
             assert!(h.load(&bytes), "failed to load {}", file.display());
             let again = h.save().unwrap();
-            assert_eq!(again, bytes, "round-trip mismatch for {}", file.display());
+            let mut h2 = harness();
+            assert!(h2.load(&again), "failed to reload saved state for {}", file.display());
+            assert_eq!(h2.save().unwrap(), again, "re-saved round-trip mismatch for {}", file.display());
             let audio = play(&mut h, &[note()], 40);
+            let audio2 = play(&mut h2, &[note()], 40);
+            assert_eq!(audio, audio2, "audio diverged after re-save for {}", file.display());
             assert!(audio.iter().all(|x| x.is_finite()), "non-finite audio for {}", file.display());
             assert!(loud(&audio), "silent audio for {}", file.display());
             count += 1;
         }
     }
     assert!(count >= 3, "expected at least 3 saved test states, found {count}");
+}
+
+#[test]
+fn midi_pitch_bend_and_sostenuto_work() {
+    use std::f64::consts::TAU;
+    let midi = |a, b, c| Send::Midi { time: 0, data: [a, b, c] };
+    let partial = |x: &[f32], hz: f64| {
+        let n = x.len() as f64;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &s) in x.iter().enumerate() {
+            let i = i as f64;
+            let y = f64::from(s) * (0.5 - 0.5 * (TAU * i / n).cos());
+            let at = TAU * hz * i / 48000.0;
+            re += y * at.cos();
+            im += y * at.sin();
+        }
+        re.hypot(im) * 4.0 / n
+    };
+    let hz = |key: i16| 440.0 * 2f64.powf((f64::from(key) - 69.0) / 12.0);
+
+    // Pitch bend: A4 (69) bent full up with default 2-semitone range -> B4 (71).
+    let mut h = harness();
+    play(&mut h, &[midi(0x90, 69, 100)], 40);
+    let bent = play(&mut h, &[midi(0xe0, 0x7f, 0x7f)], 160);
+    let tail = &bent[4800..];
+    assert!(partial(tail, hz(71)) > 10.0 * partial(tail, hz(69)), "MIDI pitch bend up should reach B4");
+    // CC 121 resets pitch bend back to center (A4).
+    let reset = play(&mut h, &[midi(0xb0, 121, 0)], 160);
+    let tail = &reset[4800..];
+    assert!(partial(tail, hz(69)) > 10.0 * partial(tail, hz(71)), "CC 121 should reset pitch bend");
+
+    // Sostenuto (CC 66): latches pre-held note 48, not post-pedal note 73 (non-harmonic with 48).
+    let mut h = harness();
+    play(&mut h, &[midi(0x90, 48, 100)], 40);
+    play(&mut h, &[midi(0xb0, 66, 127), midi(0x80, 48, 0)], 10);
+    play(&mut h, &[midi(0x90, 73, 100)], 20);
+    let held = play(&mut h, &[midi(0x80, 73, 0)], 300);
+    let tail = &held[held.len() - 9600..];
+    assert!(partial(tail, hz(48)) > 0.01, "CC 66 should hold pre-held note 48");
+    assert!(partial(tail, hz(73)) < 0.001 * partial(tail, hz(48)), "CC 66 must not latch newly struck note 73");
+    assert!(!loud(&play(&mut h, &[midi(0xb0, 66, 0)], 400)[38400..]), "releasing CC 66 should let note 48 damp");
+}
+
+#[test]
+fn voice_budget_extension_reports_and_caps_voices() {
+    use oscairn_plugin::clap_sys::{audio_buffer::clap_audio_buffer, events::*, process::clap_process};
+    let h = Hosted::new(vec![]);
+    let vb = h.table::<sys::oscairn_plugin_voice_budget>(sys::ids::OSCAIRN_EXT_VOICE_BUDGET);
+    // SAFETY: live plugin, called in CLAP order on this test thread.
+    unsafe {
+        assert!(vb.honors_volume.unwrap()(h.plugin));
+        let p = &*h.plugin;
+        assert!(p.activate.unwrap()(p, 48000.0, 1, 128) && p.start_processing.unwrap()(p));
+
+        let notes_in: Vec<clap_event_note> = (0..6)
+            .map(|i| clap_event_note {
+                header: clap_event_header { size: size_of::<clap_event_note>() as u32, time: 0, space_id: 0, type_: CLAP_EVENT_NOTE_ON, flags: 0 },
+                note_id: 100 + i,
+                port_index: 0,
+                channel: 0,
+                key: 48 + i as i16 * 2,
+                velocity: 0.8,
+            })
+            .collect();
+
+        unsafe extern "C" fn size(l: *const clap_input_events) -> u32 {
+            // SAFETY: ctx is null or points to Vec<clap_event_note>.
+            unsafe { (*l).ctx.cast::<Vec<clap_event_note>>().as_ref().map_or(0, |v| v.len() as u32) }
+        }
+        unsafe extern "C" fn get(l: *const clap_input_events, i: u32) -> *const clap_event_header {
+            // SAFETY: as size.
+            let p = unsafe { &*(*l).ctx.cast::<Vec<clap_event_note>>() };
+            std::ptr::from_ref(&p[i as usize]).cast()
+        }
+        unsafe extern "C" fn push(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+            true
+        }
+
+        let run_block = |events: Option<&Vec<clap_event_note>>| {
+            let mut channels = [[0.0f32; 128]; 2];
+            let [l, r] = &mut channels;
+            let mut data = [l.as_mut_ptr(), r.as_mut_ptr()];
+            let mut out = clap_audio_buffer { data32: data.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+            let ctx = events.map_or(std::ptr::null_mut(), |v| std::ptr::from_ref(v).cast_mut().cast());
+            let in_events = clap_input_events { ctx, size: Some(size), get: Some(get) };
+            let out_events = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(push) };
+            let process = clap_process {
+                steady_time: -1,
+                frames_count: 128,
+                transport: null(),
+                audio_inputs: null(),
+                audio_outputs: &mut out,
+                audio_inputs_count: 0,
+                audio_outputs_count: 1,
+                in_events: &in_events,
+                out_events: &out_events,
+            };
+            p.process.unwrap()(p, &process);
+        };
+
+        run_block(Some(&notes_in));
+        let mut cost = -1.0;
+        assert_eq!(vb.active_voices.unwrap()(h.plugin, &mut cost), 6);
+        assert_eq!(cost, 0.0);
+        let mut reported = [sys::oscairn_voice_budget_note::default(); 16];
+        let n = vb.notes.unwrap()(h.plugin, reported.as_mut_ptr(), 16);
+        assert_eq!(n, 6);
+        assert!(reported[..6].iter().all(|v| v.voices == 1 && v.loudness > 0.0));
+
+        // Cap to 2 voices and let excess fade out (~4 ms = 2 blocks of 128 frames at 48 kHz).
+        vb.set_limits.unwrap()(h.plugin, 2, null(), 0);
+        for _ in 0..8 {
+            run_block(None);
+        }
+        assert_eq!(vb.active_voices.unwrap()(h.plugin, &mut cost), 2);
+        assert_eq!(vb.notes.unwrap()(h.plugin, reported.as_mut_ptr(), 16), 2);
+
+        p.stop_processing.unwrap()(p);
+        p.deactivate.unwrap()(p);
+    }
 }
 
 #[test]

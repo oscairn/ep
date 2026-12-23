@@ -9,11 +9,15 @@ pub use choice::PICKER;
 use choice::{Item, Shared};
 use oscairn_ep_core::{Engine, Kind, Settings, MAX_POLYPHONY};
 use oscairn_plugin::clap_sys::entry::clap_plugin_entry;
+use oscairn_plugin::clap_sys::events::{CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VOLUME};
 use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use oscairn_plugin::sys::oscairn_role::{OSCAIRN_ROLE_HIGH_GAIN, OSCAIRN_ROLE_LEVEL, OSCAIRN_ROLE_LOW_GAIN};
-use oscairn_plugin::{Asset, AudioPort, Block, Class, Descriptor, Event, Factory, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, CLAP_VERSION};
+use oscairn_plugin::{
+    Asset, AudioPort, Block, Class, Descriptor, Event, Factory, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote,
+    CLAP_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
@@ -26,6 +30,8 @@ pub struct Ep {
     /// While active.
     engine: Option<Box<Engine>>,
     shared: Arc<Shared>,
+    /// Host voice-budget cap (0: no cap beyond Polyphony).
+    voice_limit: usize,
 }
 
 /// The choice in the state's body (RFC 0052); the built-in model leaves the body empty.
@@ -58,6 +64,7 @@ fn settings(params: &Params) -> Settings {
         tremolo_depth: p(15),
         tremolo_rate: p(16),
         tremolo_stereo: p(17) >= 0.5,
+        pitch_bend_range: p(18),
     }
 }
 
@@ -113,14 +120,17 @@ impl Plugin for Ep {
         Param::new(15, "Tremolo Depth", 0.0, 1.0, 0.0).module("Tremolo").priority(10),
         Param::new(16, "Tremolo Rate", 0.1, 12.0, 5.0).unit("Hz").module("Tremolo").priority(15),
         Param::new(17, "Tremolo Mode", 0.0, 1.0, 1.0).labels(&["Mono", "Stereo"]).module("Tremolo").priority(16),
+        Param::new(18, "Pitch Bend Range", 0.0, 24.0, 2.0).stepped().unit("st").module("Tone").priority(18),
     ];
     const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
     const NOTE_INPUTS: &'static [NotePort] = &[NotePort::CLAP_AND_MIDI];
     const DECLARES_MEMORY: bool = true;
     const LISTS_ASSETS: bool = true;
+    const VOICE_BUDGET: bool = true;
+    const HONORS_VOLUME: bool = true;
 
     fn new(_host: Host) -> Ep {
-        Ep { engine: None, shared: Shared::starting() }
+        Ep { engine: None, shared: Shared::starting(), voice_limit: 0 }
     }
     fn accepts_rate(rate: f64) -> bool {
         (8000.0..=384_000.0).contains(&rate)
@@ -128,6 +138,7 @@ impl Plugin for Ep {
     fn activate(&mut self, rate: f64, _max_frames: u32) {
         let mut engine = Box::new(Engine::new(rate as f32, Settings::default()));
         engine.set_model(self.shared.model());
+        engine.set_voice_limit(self.voice_limit);
         self.engine = Some(engine);
     }
     fn deactivate(&mut self) {
@@ -144,12 +155,27 @@ impl Plugin for Ep {
             Event::NoteOn { note, velocity } => engine.note_on(core_note(note), velocity as f32, |n| end(block, n, 0)),
             Event::NoteOff { note, velocity } => engine.note_off(core_note(note), velocity as f32),
             Event::Choke(note) => engine.choke(core_note(note)),
+            Event::Expression { note, kind: CLAP_NOTE_EXPRESSION_TUNING, value } => {
+                engine.set_note_tuning(core_note(note), value as f32);
+            }
+            Event::Expression { note, kind: CLAP_NOTE_EXPRESSION_VOLUME, value } => {
+                engine.set_note_volume(core_note(note), value as f32);
+            }
+            Event::Midi { data: [status, lsb, msb], .. } if status & 0xf0 == 0xe0 => {
+                let raw = (i32::from(msb & 0x7f) << 7) | i32::from(lsb & 0x7f);
+                engine.pitch_bend((raw - 8192) as f32 / 8192.0);
+            }
             Event::Midi { data: [status, controller, value], .. } if status & 0xf0 == 0xb0 => {
                 let channel = core_note(Note { channel: i16::from(status & 0x0f), ..Note::ANY });
                 match controller {
                     64 => engine.pedal(f32::from(value) / 127.0),
+                    66 => engine.sostenuto(value >= 64),
                     120 => engine.choke(channel),
-                    121 => engine.pedal(0.0),
+                    121 => {
+                        engine.pedal(0.0);
+                        engine.sostenuto(false);
+                        engine.pitch_bend(0.0);
+                    }
                     123 => engine.note_off(channel, 0.0),
                     _ => {}
                 }
@@ -204,6 +230,30 @@ impl Plugin for Ep {
             // The built-in model plays without it.
             out.push(Asset { library: String::new(), path: format!("{}:{id}", item::TYPE), sha256, optional: true });
         }
+    }
+    fn set_voice_limits(&mut self, limit: u32, contexts: &[VoiceContext]) {
+        let mut cap = limit;
+        for c in contexts {
+            if c.limit > 0 && (cap == 0 || c.limit < cap) {
+                cap = c.limit;
+            }
+        }
+        self.voice_limit = cap as usize;
+        if let Some(engine) = &mut self.engine {
+            engine.set_voice_limit(self.voice_limit);
+        }
+    }
+    fn active_voices(&self) -> (u32, f64) {
+        (self.engine.as_ref().map_or(0, |e| e.sounding() as u32), 0.0)
+    }
+    fn voice_notes(&self, out: &mut [VoiceNote]) -> usize {
+        let Some(engine) = &self.engine else { return 0 };
+        let mut n = 0;
+        for (slot, (note, loudness)) in out.iter_mut().zip(engine.active_notes()) {
+            *slot = VoiceNote { note_id: note.id, port_index: note.port, channel: note.channel, key: note.key, voices: 1, loudness };
+            n += 1;
+        }
+        n
     }
 }
 

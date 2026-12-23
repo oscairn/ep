@@ -124,6 +124,19 @@
       "w": 8,
       "h": 1
      }
+    },
+    {
+     "element": "stepper",
+     "label": "Pitch Bend Range",
+     "parameter": {
+      "id": 18
+     },
+     "place": {
+      "x": 8,
+      "y": 4,
+      "w": 8,
+      "h": 1
+     }
     }
    ]
   },

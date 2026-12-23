@@ -380,11 +380,17 @@ fn nothing_the_player_does_breaks_it() {
     let mut rig = Rig::new(Settings::default());
     for _ in 0..6000 {
         let key = next(128) as i16;
-        match next(8) {
+        match next(11) {
             0..=2 => rig.on(key, next(128) as f32 / 127.0),
             3..=4 => rig.engine.note_off(Note { id: -1, ..note(key) }, next(2) as f32),
             5 => rig.engine.pedal(next(128) as f32 / 127.0),
             6 => rig.engine.choke(Note { id: -1, ..note(key) }),
+            7 => rig.engine.sostenuto(next(2) == 1),
+            8 => rig.engine.pitch_bend(next(201) as f32 / 100.0 - 1.0),
+            9 => {
+                rig.engine.set_note_tuning(Note { id: -1, ..note(key) }, next(25) as f32 - 12.0);
+                rig.engine.set_note_volume(Note { id: -1, ..note(key) }, next(11) as f32 / 10.0);
+            }
             _ => {
                 let mut unit = || next(5) as f32 / 4.0;
                 let s = Settings {
@@ -405,6 +411,7 @@ fn nothing_the_player_does_breaks_it() {
                     level: 12.0 * unit(),
                     kind: Kind::ALL[next(3) as usize],
                     polyphony: 1 + next(64) as usize,
+                    pitch_bend_range: next(25) as f32,
                 };
                 rig.engine.set(s);
             }
@@ -502,4 +509,99 @@ fn reed_produces_woody_h2_bark_at_mf_to_ff() {
     eprintln!("Reed C4: vel=0.3 H2={h2_p:.1} H3={h3_p:.1} | vel=0.7 H2={h2_mf:.1} H3={h3_mf:.1} | vel=0.95 H2={h2_ff:.1} H3={h3_ff:.1}");
     assert!((-15.0..=-8.0).contains(&h2_mf), "Reed vel=0.7 H2/H1 = {h2_mf:.1} dB (expected -15..-8 dB)");
     assert!(h2_ff > h2_mf && h3_ff > h3_mf + 3.0, "Reed bark (H2+H3) should grow at ff");
+}
+
+#[test]
+fn pitch_bend_and_note_tuning_shift_frequency_without_clicks() {
+    // Default range (2 semitones): A4 (69) bent full up -> B4 (71), full down -> G4 (67).
+    let mut rig = Rig::new(of(Kind::Tine));
+    rig.on(69, 0.7);
+    let settled = slope(&rig.play(0.3)[4800..]);
+
+    // Sudden full jump up: smooth, no click, lands at B4.
+    rig.engine.pitch_bend(1.0);
+    let bent_up = rig.play(0.4);
+    assert!(slope(&bent_up) < 1.8 * settled, "pitch bend up clicked: {} over {settled}", slope(&bent_up));
+    let tail = &bent_up[4800..];
+    assert!(partial(tail, hz(71)) > 10.0 * partial(tail, hz(69)), "expected B4 after +2 st bend");
+
+    // Sudden full jump down to -1.0: smooth, lands at G4.
+    rig.engine.pitch_bend(-1.0);
+    let bent_down = rig.play(0.4);
+    assert!(slope(&bent_down) < 1.8 * settled, "pitch bend down clicked: {} over {settled}", slope(&bent_down));
+    let tail = &bent_down[4800..];
+    assert!(partial(tail, hz(67)) > 10.0 * partial(tail, hz(69)), "expected G4 after -2 st bend");
+
+    // Range = 12 semitones: +1.0 bends A4 up an octave to A5 (81).
+    rig.engine.set(Settings { pitch_bend_range: 12.0, ..of(Kind::Tine) });
+    rig.engine.pitch_bend(1.0);
+    let oct = rig.play(0.4);
+    let tail = &oct[4800..];
+    assert!(partial(tail, hz(81)) > 10.0 * partial(tail, hz(69)), "expected A5 after +12 st bend");
+
+    // Range = 0 semitones: returns to A4 (69).
+    rig.engine.set(Settings { pitch_bend_range: 0.0, ..of(Kind::Tine) });
+    let zero = rig.play(0.4);
+    let tail = &zero[4800..];
+    assert!(partial(tail, hz(69)) > 10.0 * partial(tail, hz(81)), "expected A4 with 0 st range");
+
+    // Per-note tuning shifts only the targeted note.
+    let mut rig = Rig::new(of(Kind::Tine));
+    rig.on(60, 0.7);
+    rig.on(69, 0.7);
+    rig.engine.set_note_tuning(note(69), 7.0); // A4 -> E5 (76)
+    let x = rig.play(0.4);
+    let tail = &x[4800..];
+    assert!(partial(tail, hz(60)) > 10.0 * partial(tail, hz(67)), "C4 should stay unbent");
+    assert!(partial(tail, hz(76)) > 10.0 * partial(tail, hz(69)), "A4 should shift to E5");
+}
+
+#[test]
+fn sostenuto_latches_only_currently_held_notes() {
+    let mut rig = Rig::new(of(Kind::Tine));
+    // Strike and hold C3 (48).
+    rig.on(48, 0.8);
+    rig.play(0.1);
+    // Press sostenuto while C3 is held, then release C3.
+    rig.engine.sostenuto(true);
+    rig.engine.note_off(note(48), 0.0);
+    // Strike and release C#5 (73, non-harmonic with C3) AFTER sostenuto is already down (and send another sostenuto=true).
+    rig.on(73, 0.8);
+    rig.engine.sostenuto(true);
+    rig.play(0.05);
+    rig.engine.note_off(note(73), 0.0);
+    // Wait for unlatched C#5 to damp out.
+    let x = rig.play(0.8);
+    let tail = &x[x.len() - 9600..];
+    assert!(partial(tail, hz(48)) > 0.01, "sostenuto-latched C3 should still sound");
+    assert!(partial(tail, hz(73)) < 0.001 * partial(tail, hz(48)), "post-sostenuto C#5 should have damped");
+    // Release sostenuto: C3 now damps away and ends.
+    rig.engine.sostenuto(false);
+    rig.play(1.5);
+    assert!(rig.engine.quiet(), "releasing sostenuto should let latched notes damp to silence");
+}
+
+#[test]
+fn voice_limit_caps_polyphony_and_reports_active_notes() {
+    let mut rig = Rig::new(of(Kind::Tine));
+    for k in 48..56 {
+        rig.on(k, 0.7);
+    }
+    rig.play(0.05);
+    assert_eq!(rig.engine.sounding(), 8);
+    assert_eq!(rig.engine.active_notes().count(), 8);
+
+    // Host caps voices to 3: excess voices fade out cleanly.
+    rig.engine.set_voice_limit(3);
+    rig.play(0.02);
+    assert_eq!(rig.engine.sounding(), 3);
+    assert_eq!(rig.engine.active_notes().count(), 3);
+
+    // Removing host cap restores full polyphony.
+    rig.engine.set_voice_limit(0);
+    for k in 60..66 {
+        rig.on(k, 0.7);
+    }
+    rig.play(0.02);
+    assert_eq!(rig.engine.sounding(), 9);
 }
