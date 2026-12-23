@@ -76,6 +76,8 @@ pub struct Engine {
     voices: [Voice; VOICES],
     /// Counts the changes to what a voice's modes are made with.
     stamp: u32,
+    /// The Type of the last note struck (used for preamp/speaker voicing so changing Type leaves sounding notes alone).
+    active_kind: Kind,
     pickup: Pickup,
     /// How far the pedal lifts the dampers: 0 to 1.
     lift: f32,
@@ -100,6 +102,7 @@ impl Engine {
             installed: None,
             voices: [Voice::FREE; VOICES],
             stamp: 0,
+            active_kind: settings.kind,
             pickup: pickup(&settings),
             lift: 0.0,
             mechanics: Mechanics::new(rate),
@@ -111,6 +114,7 @@ impl Engine {
     pub fn reset(&mut self) {
         self.voices = [Voice::FREE; VOICES];
         self.lift = 0.0;
+        self.active_kind = self.settings.kind;
         self.pickup = pickup(&self.settings);
         self.mechanics = Mechanics::new(self.rate);
         self.preamp = Preamp::new(self.rate);
@@ -139,6 +143,7 @@ impl Engine {
             // Nothing is heard to glide.
             self.pickup = pickup(&self.settings);
         }
+        self.active_kind = self.settings.kind;
         let model = self.model();
         let s = &self.settings;
         let strike = Strike {
@@ -195,13 +200,14 @@ impl Engine {
 
     /// `velocity` is the key's speed on its way up; 0, which most keyboards send, is an even one.
     pub fn note_off(&mut self, note: Note, velocity: f32) {
-        let mut landed = 0.0f32;
+        let mut energy = 0.0f32;
         for v in self.voices.iter_mut().filter(|v| v.state == State::Sounding && v.held && v.note.matches(&note)) {
             v.held = false;
-            landed += 1.0;
+            let w = 0.25 + 0.75 * v.swing.min(1.0);
+            energy += w * w;
         }
         let speed = if velocity > 0.0 { 0.5 + velocity.min(1.0) } else { 1.0 };
-        self.land(libm::sqrtf(landed) * speed * (1.0 - self.lift));
+        self.land(libm::sqrtf(energy) * speed * (1.0 - self.lift));
     }
 
     /// Ends a note now, in a few milliseconds.
@@ -214,9 +220,13 @@ impl Engine {
     /// The sustain pedal, 0 to 1. Between, the dampers rest lightly; pressed again, it catches what still sounds.
     pub fn pedal(&mut self, position: f32) {
         let lift = ((position - 0.3) / 0.4).clamp(0.0, 1.0);
-        let released = self.voices.iter().filter(|v| v.state == State::Sounding && !v.held).count() as f32;
+        let mut energy = 0.0f32;
+        for v in self.voices.iter().filter(|v| v.state == State::Sounding && !v.held) {
+            let w = 0.25 + 0.75 * v.swing.min(1.0);
+            energy += w * w;
+        }
         // The dampers of the notes it held land together.
-        self.land(libm::sqrtf(released) * (self.lift - lift).max(0.0));
+        self.land(libm::sqrtf(energy) * (self.lift - lift).max(0.0));
         self.lift = lift;
     }
 
@@ -257,8 +267,11 @@ impl Engine {
             let mut bus = [0.0f32; 2 * CHUNK];
             let bus = &mut bus[..2 * n];
             let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
+            let damp_near = (n as f32 / (0.005 * self.rate)).min(1.0);
             for v in self.voices.iter_mut().filter(|v| v.state != State::Free) {
-                v.set_damper(if v.held { 0.0 } else { up });
+                let target = if v.held { 0.0 } else { up };
+                let next = v.damper() + (target - v.damper()) * damp_near;
+                v.set_damper(if libm::fabsf(target - next) < 1e-4 { target } else { next });
                 if v.render(bus, self.pickup) {
                     v.state = State::Free;
                     ended(v.note);
@@ -266,7 +279,7 @@ impl Engine {
             }
             let mut noise = [0.0f32; CHUNK];
             self.mechanics.run(&thump, &mut noise[..n]);
-            self.preamp.run(bus, &noise, &self.settings, left, right);
+            self.preamp.run(bus, &noise, self.active_kind, &self.settings, left, right);
         }
     }
 }

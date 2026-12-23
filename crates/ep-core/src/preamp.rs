@@ -2,10 +2,10 @@
 //! What every note shares: the drive at twice the sample rate, the way down to one, the tone controls and the tremolo;
 //! and the noise of the mechanics.
 
-use crate::model::Thump;
+use crate::model::{Kind, Thump};
 use crate::{Settings, CHUNK};
 use core::f32::consts::{LN_10, PI, TAU};
-use libm::{cosf, expf, fabsf, powf, sinf};
+use libm::{cosf, expf, fabsf, hypotf, powf, sinf};
 
 /// The half-band filter's taps each side of its middle.
 const SIDE: usize = 11;
@@ -25,6 +25,11 @@ pub struct Preamp {
     low: f32,
     high: f32,
     dc: f32,
+    /// Per-type preamp/speaker voicing filter states.
+    v_hp: f32,
+    v_lp: f32,
+    v_mid_lo: f32,
+    v_mid_hi: f32,
     /// The filters are empty.
     pub rested: bool,
 }
@@ -58,12 +63,27 @@ impl Preamp {
         }
         let sum: f32 = taps.iter().sum();
         let taps = taps.map(|t| t * 0.25 / sum);
-        Preamp { rate, taps, history: [0.0; HISTORY], now: [0.0; 6], sides: [0.0; 2], turn: 0.0, low: 0.0, high: 0.0, dc: 0.0, rested: true }
+        Preamp {
+            rate,
+            taps,
+            history: [0.0; HISTORY],
+            now: [0.0; 6],
+            sides: [0.0; 2],
+            turn: 0.0,
+            low: 0.0,
+            high: 0.0,
+            dc: 0.0,
+            v_hp: 0.0,
+            v_lp: 0.0,
+            v_mid_lo: 0.0,
+            v_mid_hi: 0.0,
+            rested: true,
+        }
     }
 
     /// Plays one run of at most `CHUNK` frames: `bus` is the voices' sum at twice the rate, `noise` the mechanics' at
     /// the rate itself.
-    pub fn run(&mut self, bus: &mut [f32], noise: &[f32], s: &Settings, left: &mut [f32], right: &mut [f32]) {
+    pub fn run(&mut self, bus: &mut [f32], noise: &[f32], kind: Kind, s: &Settings, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
         let width = if s.tremolo_stereo { -1.0 } else { 1.0 };
         let to = [s.drive, gain(s.bass) - 1.0, gain(s.treble) - 1.0, gain(s.level), s.tremolo_depth, width];
@@ -90,6 +110,8 @@ impl Preamp {
         self.halve(bus, &mut mono[..n]);
 
         let (low, high, dc) = (follow(180.0, self.rate), follow(2200.0, self.rate), follow(8.0, self.rate));
+        let (tine_lp, tine_body) = (follow(4200.0, self.rate), follow(320.0, self.rate));
+        let (reed_hp, reed_lp, reed_mlo, reed_mhi) = (follow(100.0, self.rate), follow(3500.0, self.rate), follow(550.0, self.rate), follow(1300.0, self.rate));
         let mut peak = 0.0f32;
         for i in 0..n {
             let at = (i + 1) as f32 * step;
@@ -98,13 +120,36 @@ impl Preamp {
             peak = peak.max(fabsf(x));
             self.dc += dc * (x - self.dc);
             let x = x - self.dc;
+            let x = match kind {
+                Kind::Tine => {
+                    self.v_lp += tine_lp * (x - self.v_lp);
+                    self.v_mid_lo += tine_body * (self.v_lp - self.v_mid_lo);
+                    self.v_lp + 0.22 * self.v_mid_lo
+                }
+                Kind::Reed => {
+                    self.v_hp += reed_hp * (x - self.v_hp);
+                    let hp = x - self.v_hp;
+                    self.v_lp += reed_lp * (hp - self.v_lp);
+                    self.v_mid_lo += reed_mlo * (self.v_lp - self.v_mid_lo);
+                    self.v_mid_hi += reed_mhi * (self.v_lp - self.v_mid_hi);
+                    self.v_lp + 0.85 * (self.v_mid_hi - self.v_mid_lo)
+                }
+                Kind::Clavinet => x,
+            };
             self.low += low * (x - self.low);
             self.high += high * (x - self.high);
             let y = x + mix(from[1], self.now[1]) * self.low + mix(from[2], self.now[2]) * (x - self.high);
             left[i] = y * mix(sides[0], self.sides[0]);
             right[i] = y * mix(sides[1], self.sides[1]);
         }
-        let left_over = fabsf(self.low) + fabsf(self.high) + fabsf(self.dc) + self.history.iter().fold(0.0, |m, x| m + fabsf(*x));
+        let left_over = fabsf(self.low)
+            + fabsf(self.high)
+            + fabsf(self.dc)
+            + fabsf(self.v_hp)
+            + fabsf(self.v_lp)
+            + fabsf(self.v_mid_lo)
+            + fabsf(self.v_mid_hi)
+            + self.history.iter().fold(0.0, |m, x| m + fabsf(*x));
         if peak + left_over < SILENT {
             *self = Preamp { taps: self.taps, turn: self.turn, ..Preamp::new(self.rate) };
         }
@@ -117,7 +162,7 @@ impl Preamp {
         }
         for (i, x) in bus.iter_mut().enumerate() {
             let d = from + step * i as f32;
-            let push = 1.0 + 12.0 * d * d;
+            let push = 1.0 + 16.0 * d * d;
             // Louder than the push takes back, but not by much: the knob is for the color.
             let wet = warm(push * *x) * (1.0 + d) / push;
             *x += (4.0 * d).min(1.0) * (wet - *x);
@@ -159,8 +204,8 @@ impl Mechanics {
     }
 
     pub fn land(&mut self, level: f32) {
-        self.re += level;
-        self.brush += level;
+        self.re = if self.re < 0.0 { -hypotf(self.re, level) } else { hypotf(self.re, level) };
+        self.brush = hypotf(self.brush, level);
     }
 
     pub fn quiet(&self) -> bool {

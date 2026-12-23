@@ -58,7 +58,8 @@ pub struct Voice {
     free: [Bank; 2],
     turn: [Bank; 2],
     gain: Bank,
-    /// The rotation to half a sample later, times the gain.
+    /// The rotation to half a sample later, times the gain: undamped, and with the damper where it is.
+    free_half: [Bank; 2],
     half: [Bank; 2],
     groups: usize,
     /// The hammer's push, a half sine: its last two samples, the factor to the next, and the samples left.
@@ -90,6 +91,7 @@ impl Voice {
         free: [ZERO; 2],
         turn: [ZERO; 2],
         gain: ZERO,
+        free_half: [ZERO; 2],
         half: [ZERO; 2],
         groups: 0,
         push: [0.0; 2],
@@ -128,10 +130,12 @@ impl Voice {
             self.free[1][g][l] = keep * 2.0 * sin * cos;
             let gain = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
             self.gain[g][l] = gain;
-            self.half[0][g][l] = gain * cos;
-            self.half[1][g][l] = gain * sin;
+            let half_keep = libm::sqrtf(keep);
+            self.free_half[0][g][l] = gain * half_keep * cos;
+            self.free_half[1][g][l] = gain * half_keep * sin;
         }
         self.turn = self.free;
+        self.half = self.free_half;
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
         // Low notes swing wider, so they bark sooner.
         self.reach = model.reach * powf(261.63 / hz, 0.3).clamp(0.4, 1.8);
@@ -174,6 +178,10 @@ impl Voice {
         }
     }
 
+    pub fn damper(&self) -> f32 {
+        self.damper
+    }
+
     /// Moves the damper: 0 is off the part, 1 fully on it.
     pub fn set_damper(&mut self, down: f32) {
         if down == self.damper {
@@ -181,12 +189,15 @@ impl Voice {
         }
         self.damper = down;
         let slow = expf(-self.damp_rate * down);
+        let half_slow = libm::sqrtf(slow);
         for g in 0..self.groups {
             for l in 0..LANES {
                 // Felt takes the upper modes twice as fast.
-                let d = if g + l == 0 { slow } else { slow * slow };
+                let (d, hd) = if g + l == 0 { (slow, half_slow) } else { (slow * slow, slow) };
                 self.turn[0][g][l] = self.free[0][g][l] * d;
                 self.turn[1][g][l] = self.free[1][g][l] * d;
+                self.half[0][g][l] = self.free_half[0][g][l] * hd;
+                self.half[1][g][l] = self.free_half[1][g][l] * hd;
             }
         }
     }
@@ -251,11 +262,48 @@ impl Voice {
         (self.re, self.im, self.push) = (re, im, [y1, y2]);
     }
 
-    /// The pickup, in place: the flux through it (or the capacitance of its gap) is 1 / (1 + u^2) at a distance u from
-    /// its axis. What is heard is that value's change from one half frame to the next, summed again above the corner for
-    /// an electrostatic one.
+    /// The pickup, in place: a magnetic pickup hears the change of flux `1 / (1 + u^2)` at a distance `u` from its
+    /// axis; an electrostatic pickup hears the inverse-gap capacitance `u / (1 - a)` above its corner frequency.
     fn hear(&mut self, x: &mut [f32], pickup: Pickup) {
         let (reach, offset) = (self.reach * pickup.reach, self.offset * pickup.offset);
+        if self.leak > 0.0 {
+            let asym = (0.35 + 0.65 * offset).clamp(0.1, 2.0);
+            let cap = |x: f32| {
+                let d = reach * x;
+                // Keep the electrostatic inverse-gap curve 1/(1 - a) exact through normal strikes,
+                // only softening smoothly above |a| > 0.62 so it never approaches the pole at 1.
+                let raw = asym * d;
+                let mag = fabsf(raw);
+                let a = if mag <= 0.62 {
+                    raw
+                } else {
+                    let over = mag - 0.62;
+                    let lim = 0.62 + 0.18 * over / (0.18 + over);
+                    if raw < 0.0 {
+                        -lim
+                    } else {
+                        lim
+                    }
+                };
+                d / (1.0 - a)
+            };
+            let scale = self.scale / (reach + 0.2);
+            let mut before = cap(self.last);
+            self.last = x[x.len() - 1];
+            for v in x.iter_mut() {
+                *v = cap(*v);
+            }
+            for v in x.iter_mut() {
+                let now = *v;
+                *v = scale * (now - before);
+                before = now;
+            }
+            for v in x.iter_mut() {
+                self.heard = self.leak * self.heard + *v;
+                *v = self.heard;
+            }
+            return;
+        }
         // The flux less its value at rest, in a form that keeps a small movement's precision.
         let rest = 1.0 + offset * offset;
         let flux = |x: f32| {
@@ -274,12 +322,6 @@ impl Voice {
             let now = *v;
             *v = scale * (now - before);
             before = now;
-        }
-        if self.leak > 0.0 {
-            for v in x.iter_mut() {
-                self.heard = self.leak * self.heard + *v;
-                *v = self.heard;
-            }
         }
     }
 
