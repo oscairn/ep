@@ -1,0 +1,23 @@
+# Saved test states
+
+Saved states of Oscairn EP (plugin id `org.oscairn.ep`), one folder per published version,
+each written by that version's CLAP `state.save` implementation. `cargo test` loads every `.state`
+file under `tests/states/` through the plugin's CLAP entry points (`saved_test_states_open_and_sound`):
+each must open cleanly, round-trip through `state.save`, and render finite, non-silent audio.
+The `oscairn/packages` `state-check` job plays these same files against published builds.
+
+## Versions covered
+
+- `0.1.0`: initial release (built-in Oscairn Tine, Reed, and Clavinet models; `oscairn-plugin` CLAP state).
+
+## The files
+
+- `default-tine.state`: fresh instance at defaults (Tine / Rhodes).
+- `reed-bark.state`: Reed (Wurlitzer) with increased hardness (`0.75`), bell (`0.4`), and closer pickup (`0.3`).
+- `clavinet-bright.state`: Clavinet with bright attack (`hardness=0.8`, `bell=0.85`, `decay=0.35`).
+
+## Regenerating 0.1.0 states
+
+```sh
+cargo test --test plugin generate_0_1_0_states -- --ignored
+```

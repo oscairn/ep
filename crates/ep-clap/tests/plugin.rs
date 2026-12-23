@@ -576,3 +576,53 @@ fn the_documented_model_loads() {
     let example = text.split("```json").nth(1).unwrap().split("```").next().unwrap();
     item::parse(example).unwrap();
 }
+
+/// Every saved test state under `tests/states/<version>/*.state` opens cleanly, round-trips through
+/// `state.save`, and renders finite, non-silent audio. The packages repository's `state-check` uses
+/// these same files against published builds.
+#[test]
+fn saved_test_states_open_and_sound() {
+    let dir = Path::new(ROOT).join("tests/states");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&dir).expect("tests/states directory") {
+        let vdir = entry.unwrap().path();
+        if !vdir.is_dir() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> =
+            std::fs::read_dir(&vdir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("state")).collect();
+        files.sort();
+        for file in files {
+            let bytes = std::fs::read(&file).unwrap();
+            let mut h = harness();
+            assert!(h.load(&bytes), "failed to load {}", file.display());
+            let again = h.save().unwrap();
+            assert_eq!(again, bytes, "round-trip mismatch for {}", file.display());
+            let audio = play(&mut h, &[note()], 40);
+            assert!(audio.iter().all(|x| x.is_finite()), "non-finite audio for {}", file.display());
+            assert!(loud(&audio), "silent audio for {}", file.display());
+            count += 1;
+        }
+    }
+    assert!(count >= 3, "expected at least 3 saved test states, found {count}");
+}
+
+#[test]
+#[ignore = "regenerates tests/states/0.1.0/*.state"]
+fn generate_0_1_0_states() {
+    let out = Path::new(ROOT).join("tests/states/0.1.0");
+    std::fs::create_dir_all(&out).unwrap();
+    let cases: &[(&str, &[Send])] = &[
+        ("default-tine.state", &[]),
+        ("reed-bark.state", &[param(TYPE_PARAM, 1.0), param(5, 0.75), param(6, 0.4), param(8, 0.3)]),
+        ("clavinet-bright.state", &[param(TYPE_PARAM, 2.0), param(5, 0.8), param(6, 0.85), param(7, 0.35)]),
+    ];
+    for (name, events) in cases {
+        let mut h = harness();
+        if !events.is_empty() {
+            play(&mut h, events, 1);
+        }
+        let bytes = h.save().unwrap();
+        std::fs::write(out.join(name), bytes).unwrap();
+    }
+}
