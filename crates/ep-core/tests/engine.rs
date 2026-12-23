@@ -107,7 +107,7 @@ fn the_types_differ() {
         rms(&x[130_000..]) / rms(&x[..4800])
     };
     let [tine, reed, clavinet] = Kind::ALL.map(tail);
-    assert!(tine > 4.0 * reed && tine > 4.0 * clavinet, "{tine} {reed} {clavinet}");
+    assert!(tine > 1.8 * reed && tine > 4.0 * clavinet, "{tine} {reed} {clavinet}");
 }
 
 /// How much of a note is above its fundamental.
@@ -131,7 +131,7 @@ fn a_harder_strike_is_louder_and_barks() {
             before = now;
         }
     }
-    for (kind, times) in [(Kind::Tine, 10.0), (Kind::Reed, 4.0)] {
+    for (kind, times) in [(Kind::Tine, 5.0), (Kind::Reed, 4.0)] {
         let [soft, middle, hard] = [0.2, 0.6, 1.0].map(|v| brightness(of(kind), 45, v));
         assert!(soft < middle && middle < hard && hard > times * soft, "{kind:?}: {soft} {middle} {hard}");
     }
@@ -212,8 +212,9 @@ fn the_damper_is_heard_landing_and_only_then() {
         peak(&difference)
     };
     for kind in Kind::ALL {
-        assert!(thump(kind, 0.5, 0.0) > 0.01, "{kind:?}: {}", thump(kind, 0.5, 0.0));
-        assert!(thump(kind, 1.0, 0.0) > 1.5 * thump(kind, 0.5, 0.0), "{kind:?}");
+        let mid = thump(kind, 0.5, 0.0);
+        assert!(mid > 0.0008 && mid < 0.015, "{kind:?}: {mid}");
+        assert!(thump(kind, 1.0, 0.0) > 1.5 * mid, "{kind:?}");
         assert_eq!(thump(kind, 1.0, 1.0), 0.0, "{kind:?}: the pedal holds the damper off");
     }
 }
@@ -416,4 +417,89 @@ fn nothing_the_player_does_breaks_it() {
     }
     rig.engine.reset();
     assert!(rig.engine.quiet());
+}
+
+fn db(ratio: f64) -> f64 {
+    20.0 * ratio.max(1e-12).log10()
+}
+
+#[test]
+fn chord_key_off_thump_is_subtle_and_scales_with_energy() {
+    let chord = [56, 60, 63, 67];
+    for kind in Kind::ALL {
+        let mut single = Rig::new(Settings { kind, noise: 0.0, ..Settings::default() });
+        single.on(60, 0.65);
+        let mf_peak = peak(&single.play(0.2));
+
+        let release = |noise, hold_secs| {
+            let mut rig = Rig::new(Settings { kind, noise, ..Settings::default() });
+            for &k in &chord {
+                rig.on(k, 0.65);
+            }
+            rig.play(hold_secs);
+            for &k in &chord {
+                rig.engine.note_off(note(k), 0.0);
+            }
+            rig.play(0.08)
+        };
+        let fresh: Vec<f32> = release(0.5, 0.15).iter().zip(release(0.0, 0.15)).map(|(a, b)| a - b).collect();
+        let decayed: Vec<f32> = release(0.5, 3.0).iter().zip(release(0.0, 3.0)).map(|(a, b)| a - b).collect();
+        let fresh_peak = peak(&fresh);
+        let decayed_peak = peak(&decayed);
+        let margin_db = db(f64::from(mf_peak) / f64::from(fresh_peak));
+        eprintln!("{kind:?} key-off: mf_peak={mf_peak:.4}, 4-note_thump={fresh_peak:.5} ({margin_db:.1} dB below mf), decayed_thump={decayed_peak:.5}");
+        assert!(margin_db >= 18.0, "{kind:?}: 4-note chord key-off is only {margin_db:.1} dB below mf note");
+        assert!(decayed_peak < fresh_peak, "{kind:?}: decayed release ({decayed_peak}) should be softer than fresh ({fresh_peak})");
+    }
+}
+
+#[test]
+fn tine_bell_decays_quickly_and_pickup_is_warm() {
+    let mut rig = Rig::new(of(Kind::Tine));
+    rig.on(60, 0.6);
+    let x = rig.play(0.6);
+    let f0 = hz(60);
+    let f_bell = 6.52 * f0;
+    // Attack window: 5..80 ms; sustain window after 0.35 s: 350..500 ms.
+    let bell_attack = partial(&x[240..3840], f_bell);
+    let bell_late = partial(&x[16800..24000], f_bell);
+    let fund_late = partial(&x[16800..24000], f0);
+    let bell_drop_db = db(bell_attack / bell_late);
+    let bell_late_db = db(bell_late / fund_late);
+    eprintln!("Tine bell 6.52x: drop_by_0.35s={bell_drop_db:.1} dB, late_vs_fund={bell_late_db:.1} dB");
+    assert!(bell_drop_db > 18.0, "Tine 6.52x bell decayed only {bell_drop_db:.1} dB by 0.35 s");
+    assert!(bell_late_db < -35.0, "Tine 6.52x bell still {bell_late_db:.1} dB at 0.35 s");
+
+    let measure_h2 = |vel| {
+        let mut r = Rig::new(of(Kind::Tine));
+        r.on(60, vel);
+        let y = r.play(0.3);
+        let seg = &y[1440..12000];
+        db(partial(seg, 2.0 * f0) / partial(seg, f0))
+    };
+    let h2_soft = measure_h2(0.5);
+    let h2_mf = measure_h2(0.65);
+    let h2_ff = measure_h2(0.95);
+    eprintln!("Tine C4 H2/H1: vel=0.5 -> {h2_soft:.1} dB, vel=0.65 -> {h2_mf:.1} dB, vel=0.95 -> {h2_ff:.1} dB");
+    assert!((-12.0..=-2.0).contains(&h2_mf), "Tine mf H2/H1 = {h2_mf:.1} dB");
+    assert!(h2_ff > h2_mf + 4.0 && h2_mf > h2_soft + 3.0, "Tine H2 bark should grow strongly with velocity");
+}
+
+#[test]
+fn reed_produces_woody_h2_bark_at_mf_to_ff() {
+    let f0 = hz(60);
+    let measure = |vel| {
+        let mut r = Rig::new(of(Kind::Reed));
+        r.on(60, vel);
+        let y = r.play(0.3);
+        let seg = &y[1440..12000];
+        let h1 = partial(seg, f0);
+        (db(partial(seg, 2.0 * f0) / h1), db(partial(seg, 3.0 * f0) / h1))
+    };
+    let (h2_p, h3_p) = measure(0.3);
+    let (h2_mf, h3_mf) = measure(0.7);
+    let (h2_ff, h3_ff) = measure(0.95);
+    eprintln!("Reed C4: vel=0.3 H2={h2_p:.1} H3={h3_p:.1} | vel=0.7 H2={h2_mf:.1} H3={h3_mf:.1} | vel=0.95 H2={h2_ff:.1} H3={h3_ff:.1}");
+    assert!((-15.0..=-8.0).contains(&h2_mf), "Reed vel=0.7 H2/H1 = {h2_mf:.1} dB (expected -15..-8 dB)");
+    assert!(h2_ff > h2_mf && h3_ff > h3_mf + 3.0, "Reed bark (H2+H3) should grow at ff");
 }
