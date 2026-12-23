@@ -573,6 +573,6 @@ fn the_item_type_is_the_one_the_plugin_reads() {
 #[test]
 fn the_documented_model_loads() {
     let text = read("docs/models.md");
-    let example = text.split("```json\n").nth(1).unwrap().split("```").next().unwrap();
+    let example = text.split("```json").nth(1).unwrap().split("```").next().unwrap();
     item::parse(example).unwrap();
 }
