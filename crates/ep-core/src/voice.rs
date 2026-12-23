@@ -48,12 +48,21 @@ pub struct Voice {
     pub note: Note,
     pub state: State,
     pub held: bool,
+    pub sostenuto: bool,
     /// Which settings its modes were made with (`Engine::stamp`): a strike with others needs a new voice.
     pub stamp: u32,
     /// The largest displacement its modes can reach now, in pickup widths.
     pub swing: f32,
+    /// Per-note tuning offset in semitones (`CLAP_NOTE_EXPRESSION_TUNING`).
+    pub note_tuning: f32,
+    /// Per-note linear gain target (`CLAP_NOTE_EXPRESSION_VOLUME`).
+    pub volume_target: f32,
     re: Bank,
     im: Bank,
+    /// Base (unbent) frequency in Hz of each mode; 0.0 for unused modes.
+    mode_hz: Bank,
+    /// Undamped per-sample decay factor for each mode.
+    mode_keep: Bank,
     /// A sample's rotation and decay: undamped, and with the damper where it is.
     free: [Bank; 2],
     turn: [Bank; 2],
@@ -62,6 +71,10 @@ pub struct Voice {
     free_half: [Bank; 2],
     half: [Bank; 2],
     groups: usize,
+    /// Current applied pitch offset in semitones (smoothed pitch bend + note tuning).
+    pitch: f32,
+    /// Current per-note linear gain.
+    volume: f32,
     /// The hammer's push, a half sine: its last two samples, the factor to the next, and the samples left.
     push: [f32; 2],
     push_step: f32,
@@ -84,16 +97,23 @@ impl Voice {
         note: Note { id: -1, port: -1, channel: -1, key: -1 },
         state: State::Free,
         held: false,
+        sostenuto: false,
         stamp: 0,
         swing: 0.0,
+        note_tuning: 0.0,
+        volume_target: 1.0,
         re: ZERO,
         im: ZERO,
+        mode_hz: ZERO,
+        mode_keep: ZERO,
         free: [ZERO; 2],
         turn: [ZERO; 2],
         gain: ZERO,
         free_half: [ZERO; 2],
         half: [ZERO; 2],
         groups: 0,
+        pitch: 0.0,
+        volume: 1.0,
         push: [0.0; 2],
         push_step: 0.0,
         push_left: 0,
@@ -110,33 +130,25 @@ impl Voice {
     };
 
     /// A new note, still at rest: `strike` sets it moving.
-    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, s: Strike, rate: f32) {
+    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, s: Strike, pitch_semitones: f32, rate: f32) {
         *self = Voice { note, stamp, state: State::Sounding, held: true, ..Voice::FREE };
         let hz = frequency(note.key);
         // The decay time falls evenly in octaves from the lowest key to the highest.
         let place = ((f32::from(note.key) - 21.0) / 87.0).clamp(0.0, 1.0);
         let decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
         for (i, m) in model.modes.iter().enumerate() {
-            let hz = hz * m.ratio;
-            if m.level == 0.0 || hz > 0.45 * rate {
+            let mhz = hz * m.ratio;
+            if m.level == 0.0 || mhz > 0.45 * rate {
                 continue;
             }
             let (g, l) = (i / LANES, i % LANES);
             self.groups = g + 1;
-            let half = PI * hz / rate;
-            let (sin, cos) = (sinf(half), cosf(half));
-            let keep = expf(-3.0 * LN_10 / (decay * m.decay * rate));
-            self.free[0][g][l] = keep * (1.0 - 2.0 * sin * sin);
-            self.free[1][g][l] = keep * 2.0 * sin * cos;
-            let gain = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
-            self.gain[g][l] = gain;
-            let half_keep = libm::sqrtf(keep);
-            self.free_half[0][g][l] = gain * half_keep * cos;
-            self.free_half[1][g][l] = gain * half_keep * sin;
+            self.mode_hz[g][l] = mhz;
+            self.mode_keep[g][l] = expf(-3.0 * LN_10 / (decay * m.decay * rate));
+            self.gain[g][l] = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
         }
-        self.turn = self.free;
-        self.half = self.free_half;
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
+        self.update_modes(pitch_semitones, rate);
         // Low notes swing wider, so they bark sooner while treble stays crystalline.
         let (slope, lo, hi) = match model.kind {
             Kind::Tine => (0.62, 0.30, 2.1),
@@ -188,13 +200,63 @@ impl Voice {
         self.damper
     }
 
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    pub fn loudness(&self) -> f32 {
+        self.swing * self.fade.max(0.0) * self.volume
+    }
+
+    /// Updates the mode rotation matrices for a pitch offset in semitones, preserving phase and damping.
+    pub fn set_pitch(&mut self, semitones: f32, rate: f32) {
+        if semitones == self.pitch {
+            return;
+        }
+        self.update_modes(semitones, rate);
+    }
+
+    fn update_modes(&mut self, semitones: f32, rate: f32) {
+        self.pitch = semitones;
+        let ratio = if semitones == 0.0 { 1.0 } else { powf(2.0, semitones / 12.0) };
+        let limit = 0.45 * rate;
+        for g in 0..self.groups {
+            for l in 0..LANES {
+                let base_hz = self.mode_hz[g][l];
+                if base_hz == 0.0 {
+                    continue;
+                }
+                let hz = (base_hz * ratio).min(limit);
+                let half = PI * hz / rate;
+                let (sin, cos) = (sinf(half), cosf(half));
+                let keep = self.mode_keep[g][l];
+                self.free[0][g][l] = keep * (1.0 - 2.0 * sin * sin);
+                self.free[1][g][l] = keep * 2.0 * sin * cos;
+                let gain = self.gain[g][l];
+                let half_keep = libm::sqrtf(keep);
+                self.free_half[0][g][l] = gain * half_keep * cos;
+                self.free_half[1][g][l] = gain * half_keep * sin;
+            }
+        }
+        self.apply_damper();
+    }
+
     /// Moves the damper: 0 is off the part, 1 fully on it.
     pub fn set_damper(&mut self, down: f32) {
         if down == self.damper {
             return;
         }
         self.damper = down;
-        let slow = expf(-self.damp_rate * down);
+        self.apply_damper();
+    }
+
+    fn apply_damper(&mut self) {
+        if self.damper == 0.0 {
+            self.turn = self.free;
+            self.half = self.free_half;
+            return;
+        }
+        let slow = expf(-self.damp_rate * self.damper);
         let half_slow = libm::sqrtf(slow);
         for g in 0..self.groups {
             for l in 0..LANES {
@@ -230,10 +292,17 @@ impl Voice {
         }
         self.push_left -= pushed;
         self.hear(x, pickup);
+        let vol_from = self.volume;
+        let vol_to = self.volume_target;
+        let frames = (bus.len() / 2) as f32;
+        let vol_step = if frames > 0.0 { (vol_to - vol_from) / frames } else { 0.0 };
         for (i, (out, &y)) in bus.iter_mut().zip(x.iter()).enumerate() {
-            *out += y * (self.fade - self.fade_step * 0.5 * i as f32).max(0.0);
+            let t = 0.5 * i as f32;
+            let gain = (self.fade - self.fade_step * t).max(0.0) * (vol_from + vol_step * t);
+            *out += y * gain;
         }
-        self.fade -= self.fade_step * (bus.len() / 2) as f32;
+        self.volume = vol_to;
+        self.fade -= self.fade_step * frames;
         self.settle();
         self.fade <= 0.0 || (self.push_left == 0 && self.swing < SILENT)
     }
