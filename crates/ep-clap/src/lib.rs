@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Oscairn EP as a CLAP instrument, on the Oscairn plugin SDK: the parameters, the notes and pedal, the chosen model
+//! and the saved state around `oscairn-ep-core`.
+
+mod choice;
+pub mod item;
+
+pub use choice::PICKER;
+use choice::{Item, Shared};
+use oscairn_ep_core::{Engine, Kind, Settings, MAX_POLYPHONY};
+use oscairn_plugin::clap_sys::entry::clap_plugin_entry;
+use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
+use oscairn_plugin::clap_sys::host::clap_host;
+use oscairn_plugin::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
+use oscairn_plugin::sys::oscairn_role::{OSCAIRN_ROLE_HIGH_GAIN, OSCAIRN_ROLE_LEVEL, OSCAIRN_ROLE_LOW_GAIN};
+use oscairn_plugin::{Asset, AudioPort, Block, Class, Descriptor, Event, Factory, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, CLAP_VERSION};
+use serde::{Deserialize, Serialize};
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::null;
+use std::sync::Arc;
+
+/// The Type parameter, which the model picker's filter names.
+pub const TYPE_PARAM: u32 = 1;
+
+pub struct Ep {
+    /// While active.
+    engine: Option<Box<Engine>>,
+    shared: Arc<Shared>,
+}
+
+/// The choice in the state's body (RFC 0052); the built-in model leaves the body empty.
+#[derive(Serialize, Deserialize)]
+struct SavedChoice {
+    picker: String,
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+    sha256: String,
+}
+
+fn settings(params: &Params) -> Settings {
+    let p = |id| params.get(id) as f32;
+    Settings {
+        kind: Kind::from_value(p(TYPE_PARAM)),
+        level: p(2),
+        velocity: p(3),
+        polyphony: p(4) as usize,
+        hardness: p(5),
+        bell: p(6),
+        decay: p(7),
+        pickup_distance: p(8),
+        pickup_symmetry: p(9),
+        damper: p(10),
+        noise: p(11),
+        bass: p(12),
+        treble: p(13),
+        drive: p(14),
+        tremolo_depth: p(15),
+        tremolo_rate: p(16),
+        tremolo_stereo: p(17) >= 0.5,
+    }
+}
+
+fn core_note(n: Note) -> oscairn_ep_core::Note {
+    oscairn_ep_core::Note { id: n.id, port: n.port, channel: n.channel, key: n.key }
+}
+
+impl Ep {
+    /// The engine, with the parameters and the model as they are now.
+    fn current(&mut self, params: &Params) -> Option<&mut Engine> {
+        let engine = self.engine.as_deref_mut()?;
+        engine.set(settings(params));
+        if let Some(model) = self.shared.take() {
+            engine.set_model(model);
+        }
+        Some(engine)
+    }
+}
+
+/// Tells the host a note is over, `at` frames into the run.
+fn end(block: &mut Block, note: oscairn_ep_core::Note, at: usize) {
+    block.note_end(Note { id: note.id, port: note.port, channel: note.channel, key: note.key }, at as u32);
+}
+
+impl Plugin for Ep {
+    const DESCRIPTOR: Descriptor = Descriptor {
+        id: c"org.oscairn.ep",
+        name: c"Oscairn EP",
+        vendor: c"Oscairn",
+        url: c"https://github.com/oscairn/ep",
+        version: match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+            Ok(v) => v,
+            Err(_) => panic!("a version with a NUL"),
+        },
+        description: c"Electric pianos, physically modeled: struck tines, reeds and strings with their pickups and preamp",
+        features: &[c"instrument", c"electric-piano", c"stereo"],
+    };
+    const PARAMS: &'static [Param] = &[
+        Param::new(TYPE_PARAM, "Type", 0.0, 2.0, 0.0).labels(&Kind::NAMES).module("Tone").priority(1),
+        Param::new(2, "Level", -48.0, 12.0, 0.0).unit("dB").module("Tone").role(OSCAIRN_ROLE_LEVEL).priority(2),
+        Param::new(3, "Velocity", 0.0, 1.0, 0.5).module("Tone").priority(12),
+        Param::new(4, "Polyphony", 1.0, MAX_POLYPHONY as f64, MAX_POLYPHONY as f64).stepped().module("Tone").priority(17),
+        Param::new(5, "Hardness", 0.0, 1.0, 0.5).module("Tone").priority(4),
+        Param::new(6, "Bell", 0.0, 1.0, 0.5).module("Tone").priority(3),
+        Param::new(7, "Decay", 0.0, 1.0, 0.5).module("Tone").priority(11),
+        Param::new(8, "Pickup Distance", 0.0, 1.0, 0.5).module("Pickup").priority(5),
+        Param::new(9, "Pickup Symmetry", 0.0, 1.0, 0.5).module("Pickup").priority(6),
+        Param::new(10, "Damper", 0.0, 1.0, 0.5).module("Damper").priority(13),
+        Param::new(11, "Key-Off Noise", 0.0, 1.0, 0.5).module("Damper").priority(14),
+        Param::new(12, "Bass", -15.0, 15.0, 0.0).unit("dB").module("Preamp").role(OSCAIRN_ROLE_LOW_GAIN).priority(8),
+        Param::new(13, "Treble", -15.0, 15.0, 0.0).unit("dB").module("Preamp").role(OSCAIRN_ROLE_HIGH_GAIN).priority(9),
+        Param::new(14, "Drive", 0.0, 1.0, 0.0).module("Preamp").priority(7),
+        Param::new(15, "Tremolo Depth", 0.0, 1.0, 0.0).module("Tremolo").priority(10),
+        Param::new(16, "Tremolo Rate", 0.1, 12.0, 5.0).unit("Hz").module("Tremolo").priority(15),
+        Param::new(17, "Tremolo Mode", 0.0, 1.0, 1.0).labels(&["Mono", "Stereo"]).module("Tremolo").priority(16),
+    ];
+    const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
+    const NOTE_INPUTS: &'static [NotePort] = &[NotePort::CLAP_AND_MIDI];
+    const DECLARES_MEMORY: bool = true;
+    const LISTS_ASSETS: bool = true;
+
+    fn new(_host: Host) -> Ep {
+        Ep { engine: None, shared: Shared::starting() }
+    }
+    fn accepts_rate(rate: f64) -> bool {
+        (8000.0..=384_000.0).contains(&rate)
+    }
+    fn activate(&mut self, rate: f64, _max_frames: u32) {
+        let mut engine = Box::new(Engine::new(rate as f32, Settings::default()));
+        engine.set_model(self.shared.model());
+        self.engine = Some(engine);
+    }
+    fn deactivate(&mut self) {
+        self.engine = None;
+    }
+    fn reset(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.reset();
+        }
+    }
+    fn event(&mut self, event: &Event, block: &mut Block) {
+        let Some(engine) = self.current(block.params()) else { return };
+        match *event {
+            Event::NoteOn { note, velocity } => engine.note_on(core_note(note), velocity as f32, |n| end(block, n, 0)),
+            Event::NoteOff { note, velocity } => engine.note_off(core_note(note), velocity as f32),
+            Event::Choke(note) => engine.choke(core_note(note)),
+            Event::Midi { data: [status, controller, value], .. } if status & 0xf0 == 0xb0 => {
+                let channel = core_note(Note { channel: i16::from(status & 0x0f), ..Note::ANY });
+                match controller {
+                    64 => engine.pedal(f32::from(value) / 127.0),
+                    120 => engine.choke(channel),
+                    121 => engine.pedal(0.0),
+                    123 => engine.note_off(channel, 0.0),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    fn render(&mut self, block: &mut Block) {
+        let frames = block.frames();
+        let Some(engine) = self.current(block.params()) else { return };
+        // The notes that ended, told once the outputs are given back.
+        let mut over = [oscairn_ep_core::Note { id: -1, port: -1, channel: -1, key: -1 }; Engine::VOICES];
+        let mut count = 0;
+        if let Some([left, right]) = block.outputs::<2>(0) {
+            engine.render(left, right, |n| {
+                over[count] = n;
+                count += 1;
+            });
+        }
+        for n in &over[..count] {
+            end(block, *n, frames);
+        }
+    }
+    fn status(&self, _input_silent: bool) -> Status {
+        if self.engine.as_ref().is_none_or(|e| e.quiet()) {
+            Status::Sleep
+        } else {
+            Status::Continue
+        }
+    }
+    fn save(&self, body: &mut Vec<u8>) {
+        if let Some(Item { id, sha256 }) = self.shared.item() {
+            let saved = SavedChoice { picker: PICKER.into(), kind: item::TYPE.into(), id, sha256 };
+            body.extend(serde_json::to_vec(&saved).unwrap_or_default());
+        }
+    }
+    fn load(&mut self, _version: u32, body: &[u8], _params: &Params) -> Result<(), String> {
+        let item = if body.is_empty() {
+            None
+        } else {
+            let saved: SavedChoice = serde_json::from_slice(body).map_err(|e| format!("the state's model: {e}"))?;
+            (saved.picker == PICKER && saved.kind == item::TYPE).then_some(Item { id: saved.id, sha256: saved.sha256 })
+        };
+        self.shared.restore(item);
+        Ok(())
+    }
+    fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
+        Some(Memory { shared_bytes: 0, context_bytes: std::mem::size_of::<Engine>() as u64, asset_bytes: 0 })
+    }
+    fn assets(&self, out: &mut Vec<Asset>) {
+        if let Some(Item { id, sha256 }) = self.shared.item() {
+            // The built-in model plays without it.
+            out.push(Asset { library: String::new(), path: format!("{}:{id}", item::TYPE), sha256, optional: true });
+        }
+    }
+}
+
+static SDK: Factory = Factory::new(&[Class::of::<Ep>()]);
+
+/// The SDK's factory.
+fn sdk() -> &'static clap_plugin_factory {
+    // SAFETY: the SDK's table for this id, which lives as long as the binary.
+    unsafe { &*SDK.get(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>() }
+}
+
+unsafe extern "C" fn plugin_count(_: *const clap_plugin_factory) -> u32 {
+    // SAFETY: the SDK's function and its own factory, as in the two below.
+    sdk().get_plugin_count.map_or(0, |f| unsafe { f(sdk()) })
+}
+
+unsafe extern "C" fn plugin_descriptor(_: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
+    // SAFETY: as plugin_count.
+    sdk().get_plugin_descriptor.map_or(null(), |f| unsafe { f(sdk(), index) })
+}
+
+unsafe extern "C" fn create_plugin(_: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
+    // SAFETY: as plugin_count, with the host's arguments; `give` takes what the SDK made for it.
+    unsafe { choice::give(sdk().create_plugin.map_or(null(), |f| f(sdk(), host, id)), host) }
+}
+
+static FACTORY: clap_plugin_factory =
+    clap_plugin_factory { get_plugin_count: Some(plugin_count), get_plugin_descriptor: Some(plugin_descriptor), create_plugin: Some(create_plugin) };
+
+unsafe extern "C" fn get_factory(id: *const c_char) -> *const c_void {
+    // SAFETY: the host's terminated id.
+    if !id.is_null() && unsafe { CStr::from_ptr(id) } == CLAP_PLUGIN_FACTORY_ID {
+        return std::ptr::from_ref(&FACTORY).cast();
+    }
+    null()
+}
+
+/// The CLAP entry point.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static clap_entry: clap_plugin_entry =
+    clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(Factory::init), deinit: Some(Factory::deinit), get_factory: Some(get_factory) };

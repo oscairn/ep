@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One note: a hammer's push on a few damped modes, and the pickup's curve over how far they move.
+//!
+//! A mode is a rotating complex number that decays: its imaginary part is the displacement, its real part the
+//! velocity. The hammer adds to the velocity over its contact time, so a strike starts smoothly and a repeated one
+//! meets the part as it is then moving. The pickup is read at twice the sample rate.
+
+use crate::model::{Model, MODES};
+use crate::{Note, CHUNK};
+use core::f32::consts::{LN_10, PI};
+use libm::{cosf, expf, fabsf, powf, sinf};
+
+const LANES: usize = 4;
+const GROUPS: usize = MODES / LANES;
+type Bank = [[f32; LANES]; GROUPS];
+const ZERO: Bank = [[0.0; LANES]; GROUPS];
+/// A voice whose displacement is under this (in pickup widths, -100 dB) has ended.
+const SILENT: f32 = 1e-5;
+/// The time a stolen or choked voice takes to fade, s.
+const FADE: f32 = 0.004;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Free,
+    Sounding,
+    /// Stolen or choked: on its way out, and no longer the player's.
+    Fading,
+}
+
+/// What a strike takes from the settings.
+#[derive(Clone, Copy)]
+pub struct Strike {
+    pub velocity: f32,
+    pub hardness: f32,
+    pub bell: f32,
+    pub decay: f32,
+}
+
+/// The pickup's position now: factors on the model's reach and offset.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Pickup {
+    pub reach: f32,
+    pub offset: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Voice {
+    pub note: Note,
+    pub state: State,
+    pub held: bool,
+    /// Which settings its modes were made with (`Engine::stamp`): a strike with others needs a new voice.
+    pub stamp: u32,
+    /// The largest displacement its modes can reach now, in pickup widths.
+    pub swing: f32,
+    re: Bank,
+    im: Bank,
+    /// A sample's rotation and decay: undamped, and with the damper where it is.
+    free: [Bank; 2],
+    turn: [Bank; 2],
+    gain: Bank,
+    /// The rotation to half a sample later, times the gain.
+    half: [Bank; 2],
+    groups: usize,
+    /// The hammer's push, a half sine: its last two samples, the factor to the next, and the samples left.
+    push: [f32; 2],
+    push_step: f32,
+    push_left: usize,
+    damper: f32,
+    damp_rate: f32,
+    reach: f32,
+    offset: f32,
+    last: f32,
+    /// An electrostatic pickup's high-pass (factor and state); a factor of 0 is a magnetic pickup.
+    leak: f32,
+    heard: f32,
+    scale: f32,
+    fade: f32,
+    fade_step: f32,
+}
+
+impl Voice {
+    pub const FREE: Voice = Voice {
+        note: Note { id: -1, port: -1, channel: -1, key: -1 },
+        state: State::Free,
+        held: false,
+        stamp: 0,
+        swing: 0.0,
+        re: ZERO,
+        im: ZERO,
+        free: [ZERO; 2],
+        turn: [ZERO; 2],
+        gain: ZERO,
+        half: [ZERO; 2],
+        groups: 0,
+        push: [0.0; 2],
+        push_step: 0.0,
+        push_left: 0,
+        damper: 0.0,
+        damp_rate: 0.0,
+        reach: 0.0,
+        offset: 0.0,
+        last: 0.0,
+        leak: 0.0,
+        heard: 0.0,
+        scale: 0.0,
+        fade: 1.0,
+        fade_step: 0.0,
+    };
+
+    /// A new note, still at rest: `strike` sets it moving.
+    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, s: Strike, rate: f32) {
+        *self = Voice { note, stamp, state: State::Sounding, held: true, ..Voice::FREE };
+        let hz = frequency(note.key);
+        // The decay time falls evenly in octaves from the lowest key to the highest.
+        let place = ((f32::from(note.key) - 21.0) / 87.0).clamp(0.0, 1.0);
+        let decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
+        for (i, m) in model.modes.iter().enumerate() {
+            let hz = hz * m.ratio;
+            if m.level == 0.0 || hz > 0.45 * rate {
+                continue;
+            }
+            let (g, l) = (i / LANES, i % LANES);
+            self.groups = g + 1;
+            let half = PI * hz / rate;
+            let (sin, cos) = (sinf(half), cosf(half));
+            let keep = expf(-3.0 * LN_10 / (decay * m.decay * rate));
+            self.free[0][g][l] = keep * (1.0 - 2.0 * sin * sin);
+            self.free[1][g][l] = keep * 2.0 * sin * cos;
+            let gain = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
+            self.gain[g][l] = gain;
+            self.half[0][g][l] = gain * cos;
+            self.half[1][g][l] = gain * sin;
+        }
+        self.turn = self.free;
+        self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
+        // Low notes swing wider, so they bark sooner.
+        self.reach = model.reach * powf(261.63 / hz, 0.3).clamp(0.4, 1.8);
+        self.offset = model.offset;
+        if model.corner > 0.0 {
+            self.leak = expf(-PI * model.corner / rate);
+            self.scale = 1.0;
+        } else {
+            // The change of flux grows with frequency; the coil and preamp of a real one level it, as this does.
+            self.scale = rate / (PI * hz);
+        }
+        self.scale *= model.level;
+    }
+
+    /// The hammer hits, whether the part rests or moves.
+    pub fn strike(&mut self, model: &Model, s: Strike, rate: f32) {
+        let hz = frequency(self.note.key);
+        // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
+        // than 0.7 of a period, where the push would begin to cancel the note itself.
+        let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), -0.35);
+        let contact = (model.contact * 1e-3 * soft * powf(261.63 / hz, 0.75)).min(0.7 / hz);
+        let n = ((contact * rate) as usize).max(2);
+        let step = PI / n as f32;
+        // The first mode's answer to a half sine of n samples and area 1, so the level does not follow the contact time.
+        let x = PI * hz * n as f32 / rate;
+        let near = 1.0 - (2.0 * x / PI) * (2.0 * x / PI);
+        let answer = if fabsf(near) < 1e-2 { PI / 4.0 } else { cosf(x) / near };
+        let peak = s.velocity * step / 2.0 / answer;
+        // The two samples before the first: the recurrence y = step * y1 - y2 then gives sin((i + 0.5) * step).
+        self.push = [peak * sinf(-0.5 * step), peak * sinf(-1.5 * step)];
+        self.push_step = 2.0 * cosf(step);
+        self.push_left = n;
+        self.swing = self.swing.max(s.velocity * self.reach);
+    }
+
+    pub fn fade_out(&mut self, rate: f32) {
+        if self.state == State::Sounding {
+            self.state = State::Fading;
+            self.fade_step = 1.0 / (FADE * rate);
+        }
+    }
+
+    /// Moves the damper: 0 is off the part, 1 fully on it.
+    pub fn set_damper(&mut self, down: f32) {
+        if down == self.damper {
+            return;
+        }
+        self.damper = down;
+        let slow = expf(-self.damp_rate * down);
+        for g in 0..self.groups {
+            for l in 0..LANES {
+                // Felt takes the upper modes twice as fast.
+                let d = if g + l == 0 { slow } else { slow * slow };
+                self.turn[0][g][l] = self.free[0][g][l] * d;
+                self.turn[1][g][l] = self.free[1][g][l] * d;
+            }
+        }
+    }
+
+    /// Adds the voice to `bus`, two values a frame. True once it has ended.
+    pub fn render(&mut self, bus: &mut [f32], pickup: Pickup) -> bool {
+        let mut x = [0.0f32; 2 * CHUNK];
+        let x = &mut x[..bus.len()];
+        let pushed = self.push_left.min(x.len() / 2);
+        let (first, rest) = x.split_at_mut(2 * pushed);
+        match self.groups {
+            1 => {
+                self.vibrate::<1, true>(first);
+                self.vibrate::<1, false>(rest);
+            }
+            2 => {
+                self.vibrate::<2, true>(first);
+                self.vibrate::<2, false>(rest);
+            }
+            _ => {
+                self.vibrate::<GROUPS, true>(first);
+                self.vibrate::<GROUPS, false>(rest);
+            }
+        }
+        self.push_left -= pushed;
+        self.hear(x, pickup);
+        for (i, (out, &y)) in bus.iter_mut().zip(x.iter()).enumerate() {
+            *out += y * (self.fade - self.fade_step * 0.5 * i as f32).max(0.0);
+        }
+        self.fade -= self.fade_step * (bus.len() / 2) as f32;
+        self.settle();
+        self.fade <= 0.0 || (self.push_left == 0 && self.swing < SILENT)
+    }
+
+    /// The displacement at each frame and half a frame later.
+    fn vibrate<const G: usize, const PUSHED: bool>(&mut self, x: &mut [f32]) {
+        // Copies the compiler can keep in registers.
+        let (mut re, mut im) = (self.re, self.im);
+        let ([c, s], gain, [hc, hs]) = (self.turn, self.gain, self.half);
+        let [mut y1, mut y2] = self.push;
+        for frame in x.chunks_exact_mut(2) {
+            let mut push = 0.0;
+            if PUSHED {
+                push = self.push_step * y1 - y2;
+                y2 = y1;
+                y1 = push;
+            }
+            let (mut now, mut then) = ([0.0f32; LANES], [0.0f32; LANES]);
+            for g in 0..G {
+                for l in 0..LANES {
+                    let r = if PUSHED { re[g][l] + push } else { re[g][l] };
+                    let i = im[g][l];
+                    now[l] += gain[g][l] * i;
+                    then[l] += hc[g][l] * i + hs[g][l] * r;
+                    re[g][l] = r * c[g][l] - i * s[g][l];
+                    im[g][l] = r * s[g][l] + i * c[g][l];
+                }
+            }
+            frame[0] = now[0] + now[1] + (now[2] + now[3]);
+            frame[1] = then[0] + then[1] + (then[2] + then[3]);
+        }
+        (self.re, self.im, self.push) = (re, im, [y1, y2]);
+    }
+
+    /// The pickup, in place: the flux through it (or the capacitance of its gap) is 1 / (1 + u^2) at a distance u from
+    /// its axis. What is heard is that value's change from one half frame to the next, summed again above the corner for
+    /// an electrostatic one.
+    fn hear(&mut self, x: &mut [f32], pickup: Pickup) {
+        let (reach, offset) = (self.reach * pickup.reach, self.offset * pickup.offset);
+        // The flux less its value at rest, in a form that keeps a small movement's precision.
+        let rest = 1.0 + offset * offset;
+        let flux = |x: f32| {
+            let d = reach * x;
+            -d * (d + 2.0 * offset) / (rest * (1.0 + (d + offset) * (d + offset)))
+        };
+        // Levels the pickup's sensitivity over its positions, not fully: a close pickup is still a little louder.
+        let scale = self.scale / (reach * 2.0 * offset / (rest * rest) + 0.35 * reach + 0.1);
+        // The last value again, with the pickup where it is now: a moving pickup makes no click.
+        let mut before = flux(self.last);
+        self.last = x[x.len() - 1];
+        for v in x.iter_mut() {
+            *v = flux(*v);
+        }
+        for v in x.iter_mut() {
+            let now = *v;
+            *v = scale * (now - before);
+            before = now;
+        }
+        if self.leak > 0.0 {
+            for v in x.iter_mut() {
+                self.heard = self.leak * self.heard + *v;
+                *v = self.heard;
+            }
+        }
+    }
+
+    /// Clears what has decayed to nothing, before it becomes a denormal number, and measures the rest.
+    fn settle(&mut self) {
+        let mut swing = 0.0;
+        for g in 0..self.groups {
+            for l in 0..LANES {
+                let size = fabsf(self.re[g][l]) + fabsf(self.im[g][l]);
+                if size < 1e-15 {
+                    self.re[g][l] = 0.0;
+                    self.im[g][l] = 0.0;
+                }
+                swing += size * fabsf(self.gain[g][l]);
+            }
+        }
+        if fabsf(self.heard) < 1e-15 {
+            self.heard = 0.0;
+        }
+        self.swing = swing * self.reach;
+    }
+}
+
+/// Equal temperament at A = 440 Hz.
+fn frequency(key: i16) -> f32 {
+    440.0 * powf(2.0, (f32::from(key) - 69.0) / 12.0)
+}

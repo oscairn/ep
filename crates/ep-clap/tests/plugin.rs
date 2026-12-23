@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The plugin through its CLAP interface: notes, state, the model picker, the layout, the item type and the docs.
+
+use oscairn_ep::{clap_entry, item, Ep, PICKER, TYPE_PARAM};
+use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
+use oscairn_plugin::clap_sys::host::clap_host;
+use oscairn_plugin::clap_sys::plugin::clap_plugin;
+use oscairn_plugin::clap_sys::process::{CLAP_PROCESS_CONTINUE, CLAP_PROCESS_SLEEP};
+use oscairn_plugin::sys;
+use oscairn_plugin::testing::{Harness, Send};
+use oscairn_plugin::{Param, Plugin};
+use serde_json::{json, Value};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::ptr::null;
+
+const ID: &CStr = c"org.oscairn.ep";
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+/// Counts this thread's allocations and frees.
+struct Counting;
+thread_local!(static CALLS: Cell<u64> = const { Cell::new(0) });
+// SAFETY: the system's allocator, with a count beside it.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        CALLS.set(CALLS.get() + 1);
+        // SAFETY: the caller's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        CALLS.set(CALLS.get() + 1);
+        // SAFETY: the caller's.
+        unsafe { System.dealloc(p, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn harness() -> Harness {
+    Harness::new(&clap_entry, ID, 48000.0, 512).unwrap()
+}
+
+/// Plays blocks of 128 frames, the events in the first one; returns the left side.
+fn play(h: &mut Harness, events: &[Send], blocks: usize) -> Vec<f32> {
+    let mut all = Vec::new();
+    for i in 0..blocks {
+        let mut out = [vec![0.0f32; 128], vec![0.0f32; 128]];
+        h.process(&mut [], &mut out, if i == 0 { events } else { &[] });
+        all.extend_from_slice(&out[0]);
+    }
+    all
+}
+
+fn note() -> Send {
+    Send::NoteOn { time: 0, id: 1, key: 48, velocity: 0.8 }
+}
+
+fn param(id: u32, value: f64) -> Send {
+    Send::Param { time: 0, id, value }
+}
+
+fn loud(x: &[f32]) -> bool {
+    x.iter().any(|x| x.abs() > 0.01)
+}
+
+#[test]
+fn a_note_sounds_at_its_sample_ends_once_and_the_plugin_sleeps() {
+    let mut h = harness();
+    let mut out = [vec![1.0f32; 256], vec![1.0f32; 256]];
+    assert_eq!(h.process(&mut [], &mut out, &[]).0, CLAP_PROCESS_SLEEP);
+    assert!(out[0].iter().all(|x| *x == 0.0));
+    let (status, _) = h.process(&mut [], &mut out, &[Send::NoteOn { time: 100, id: 7, key: 60, velocity: 1.0 }]);
+    assert_eq!(status, CLAP_PROCESS_CONTINUE);
+    assert!(out[0][..100].iter().all(|x| *x == 0.0) && loud(&out[0][100..]));
+    let mut ends = Vec::new();
+    let mut status = CLAP_PROCESS_CONTINUE;
+    for i in 0..400 {
+        let off = [Send::NoteOff { time: 5, id: 7, key: 60 }];
+        let (now, ended) = h.process(&mut [], &mut out, if i == 0 { &off } else { &[] });
+        ends.extend(ended.iter().map(|e| (e.id, e.key)));
+        status = now;
+    }
+    assert_eq!(ends, [(7, 60)]);
+    assert_eq!(status, CLAP_PROCESS_SLEEP);
+}
+
+#[test]
+fn midi_notes_and_the_sustain_pedal_work() {
+    let midi = |a, b, c| Send::Midi { time: 0, data: [a, b, c] };
+    let mut h = harness();
+    play(&mut h, &[midi(0x90, 48, 100), midi(0xb0, 64, 127)], 40);
+    assert!(loud(&play(&mut h, &[midi(0x80, 48, 0)], 200)[24000..]), "the pedal holds the note");
+    assert!(!loud(&play(&mut h, &[midi(0xb0, 64, 0)], 200)[24000..]), "and lets it go");
+    play(&mut h, &[midi(0x90, 48, 100)], 40);
+    assert!(!loud(&play(&mut h, &[midi(0xb1, 123, 0), midi(0xb0, 123, 0)], 200)[24000..]), "all notes off");
+}
+
+#[test]
+fn the_audio_thread_never_allocates() {
+    let mut h = harness();
+    let mut out = [vec![0.0f32; 128], vec![0.0f32; 128]];
+    let mut events: Vec<Send> = (0..90).map(|i| Send::NoteOn { time: i, id: i as i32, key: 20 + i as i16, velocity: 0.9 }).collect();
+    events.extend([param(TYPE_PARAM, 2.0), param(14, 0.7), param(4, 9.0), Send::Midi { time: 127, data: [0xb0, 64, 127] }]);
+    let before = CALLS.get();
+    for i in 0..200 {
+        h.process(&mut [], &mut out, if i % 50 == 0 { &events } else { &[] });
+    }
+    assert_eq!(CALLS.get(), before);
+}
+
+#[test]
+fn a_state_brings_back_the_sound() {
+    let mut h = harness();
+    let mut events: Vec<Send> = Ep::PARAMS.iter().map(|p| param(p.id, p.clamp(p.min + 0.7 * (p.max - p.min)))).collect();
+    events.push(param(TYPE_PARAM, 1.0));
+    play(&mut h, &events, 1);
+    let state = h.save().unwrap();
+    let x = play(&mut h, &[note()], 50);
+    let mut again = harness();
+    assert_ne!(play(&mut harness(), &[note()], 50), x, "the values are not the defaults'");
+    assert!(again.load(&state));
+    assert_eq!(play(&mut again, &[note()], 50), x);
+    assert_eq!(again.save().unwrap(), state);
+    // A damaged state is refused and changes nothing.
+    assert!(!again.load(&state[..state.len() - 1]) && !again.load(b"other"));
+    assert_eq!(again.save().unwrap(), state);
+}
+
+/// The parameters the first build had: a saved state and an automation lane name them by these numbers.
+#[test]
+fn the_parameters_are_permanent() {
+    let now: Vec<_> = Ep::PARAMS.iter().map(|p| (p.id, p.name, p.min, p.max, p.default)).collect();
+    let first = [
+        (1, "Type", 0.0, 2.0, 0.0),
+        (2, "Level", -48.0, 12.0, 0.0),
+        (3, "Velocity", 0.0, 1.0, 0.5),
+        (4, "Polyphony", 1.0, 64.0, 64.0),
+        (5, "Hardness", 0.0, 1.0, 0.5),
+        (6, "Bell", 0.0, 1.0, 0.5),
+        (7, "Decay", 0.0, 1.0, 0.5),
+        (8, "Pickup Distance", 0.0, 1.0, 0.5),
+        (9, "Pickup Symmetry", 0.0, 1.0, 0.5),
+        (10, "Damper", 0.0, 1.0, 0.5),
+        (11, "Key-Off Noise", 0.0, 1.0, 0.5),
+        (12, "Bass", -15.0, 15.0, 0.0),
+        (13, "Treble", -15.0, 15.0, 0.0),
+        (14, "Drive", 0.0, 1.0, 0.0),
+        (15, "Tremolo Depth", 0.0, 1.0, 0.0),
+        (16, "Tremolo Rate", 0.1, 12.0, 5.0),
+        (17, "Tremolo Mode", 0.0, 1.0, 1.0),
+    ];
+    assert_eq!(now, first);
+    assert_eq!(Ep::PARAMS[0].labels, ["Tine", "Reed", "Clavinet"]);
+}
+
+// ---- the model picker, against a host that lists items
+
+struct Item {
+    id: String,
+    sha256: String,
+    path: PathBuf,
+}
+
+/// A host with `oscairn.assets/draft-5`.
+struct Lister {
+    items: Vec<Item>,
+    dirty: Cell<u32>,
+}
+
+unsafe fn lister<'a>(h: *const clap_host) -> &'a Lister {
+    // SAFETY: the test's host, its data a Lister that outlives the plugin.
+    unsafe { &*(*h).host_data.cast::<Lister>() }
+}
+
+fn copy(s: &str, to: &mut [c_char]) {
+    for (to, from) in to.iter_mut().zip(s.bytes().chain([0])) {
+        *to = from as c_char;
+    }
+}
+
+fn c_item(i: &Item) -> sys::oscairn_item {
+    let mut item = sys::oscairn_item { version: 1, ..Default::default() };
+    copy(item::TYPE, &mut item.type_);
+    copy(&i.id, &mut item.id);
+    copy(&i.sha256, &mut item.sha256);
+    copy(i.path.to_str().unwrap(), &mut item.path);
+    item
+}
+
+unsafe extern "C" fn item_count(h: *const clap_host, kind: *const c_char, version: u32) -> u32 {
+    // SAFETY: the plugin's terminated string.
+    assert_eq!((unsafe { CStr::from_ptr(kind) }.to_str(), version), (Ok(item::TYPE), 1));
+    // SAFETY: our host.
+    unsafe { lister(h) }.items.len() as u32
+}
+
+unsafe extern "C" fn item_get(h: *const clap_host, index: u32, out: *mut sys::oscairn_item) -> bool {
+    // SAFETY: our host, and the plugin's struct.
+    unsafe { lister(h).items.get(index as usize).map(|i| *out = c_item(i)).is_some() }
+}
+
+unsafe extern "C" fn mark_dirty(h: *const clap_host) {
+    // SAFETY: our host.
+    let l = unsafe { lister(h) };
+    l.dirty.set(l.dirty.get() + 1);
+}
+
+static ASSETS: sys::oscairn_host_assets =
+    sys::oscairn_host_assets { resolve: None, library_root: None, create: None, resolve_sample: None, item_count: Some(item_count), item_get: Some(item_get) };
+static STATE: oscairn_plugin::clap_sys::ext::state::clap_host_state = oscairn_plugin::clap_sys::ext::state::clap_host_state { mark_dirty: Some(mark_dirty) };
+
+unsafe extern "C" fn extension(_: *const clap_host, id: *const c_char) -> *const c_void {
+    // SAFETY: the plugin's terminated string.
+    match unsafe { CStr::from_ptr(id) } {
+        x if x == sys::ids::OSCAIRN_EXT_ASSETS => std::ptr::from_ref(&ASSETS).cast(),
+        x if x == c"clap.state" => std::ptr::from_ref(&STATE).cast(),
+        _ => null(),
+    }
+}
+
+unsafe extern "C" fn nothing(_: *const clap_host) {}
+
+/// An instance in that host. The fields drop in order: the plugin first.
+struct Hosted {
+    plugin: *const clap_plugin,
+    lister: Box<Lister>,
+    _host: Box<clap_host>,
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: the live plugin, inactive; its host is still there.
+        unsafe { (*self.plugin).destroy.unwrap()(self.plugin) }
+    }
+}
+
+impl Hosted {
+    fn new(items: Vec<Item>) -> Hosted {
+        let lister = Box::new(Lister { items, dirty: Cell::new(0) });
+        let host = Box::new(clap_host {
+            clap_version: oscairn_plugin::CLAP_VERSION,
+            host_data: std::ptr::from_ref(&*lister).cast_mut().cast(),
+            name: c"test".as_ptr(),
+            vendor: c"".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"0".as_ptr(),
+            get_extension: Some(extension),
+            request_restart: Some(nothing),
+            request_process: Some(nothing),
+            request_callback: Some(nothing),
+        });
+        // SAFETY: the plugin's entry, called as a host does.
+        unsafe {
+            assert!(clap_entry.init.unwrap()(c"".as_ptr()));
+            let factory = clap_entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>();
+            let plugin = (*factory).create_plugin.unwrap()(factory, &*host, ID.as_ptr());
+            assert!((*plugin).init.unwrap()(plugin));
+            Hosted { plugin, lister, _host: host }
+        }
+    }
+
+    fn table<T>(&self, id: &CStr) -> &T {
+        // SAFETY: the callers name the table's own type.
+        unsafe { &*(*self.plugin).get_extension.unwrap()(self.plugin, id.as_ptr()).cast::<T>() }
+    }
+
+    fn choose_as(&self, picker: &CStr, kind: &str, item: Option<&Item>) -> Result<(), String> {
+        let t = self.table::<sys::oscairn_plugin_item_choice>(sys::ids::OSCAIRN_EXT_ITEM_CHOICE);
+        let (kind, item) = (CString::new(kind).unwrap(), item.map(c_item));
+        let mut message = [0 as c_char; 200];
+        let p = item.as_ref().map_or(null(), std::ptr::from_ref);
+        // SAFETY: the plugin's call, with our strings and buffer.
+        unsafe {
+            let ok = t.set_item.unwrap()(self.plugin, picker.as_ptr(), kind.as_ptr(), p, message.as_mut_ptr(), 200);
+            ok.then_some(()).ok_or_else(|| CStr::from_ptr(message.as_ptr()).to_str().unwrap().to_owned())
+        }
+    }
+
+    fn choose(&self, item: Option<&Item>) -> Result<(), String> {
+        self.choose_as(&CString::new(PICKER).unwrap(), item::TYPE, item)
+    }
+
+    fn chosen(&self) -> Option<(String, String)> {
+        let t = self.table::<sys::oscairn_plugin_item_choice>(sys::ids::OSCAIRN_EXT_ITEM_CHOICE);
+        let (mut id, mut sha) = ([0 as c_char; 65], [0 as c_char; 65]);
+        // SAFETY: the plugin's call, with two buffers of 65 bytes.
+        unsafe {
+            t.get_item.unwrap()(self.plugin, c"model".as_ptr(), id.as_mut_ptr(), sha.as_mut_ptr())
+                .then(|| [id, sha].map(|s| CStr::from_ptr(s.as_ptr()).to_str().unwrap().to_owned()).into())
+        }
+    }
+
+    fn assets(&self) -> Vec<(String, String, bool)> {
+        let t = self.table::<sys::oscairn_plugin_asset_dependencies>(sys::ids::OSCAIRN_EXT_ASSET_DEPENDENCIES);
+        // SAFETY: the plugin's calls and our struct.
+        unsafe {
+            (0..t.count.unwrap()(self.plugin))
+                .map(|i| {
+                    let mut r = sys::oscairn_asset_ref { library: [0; 64], path: [0; 1024], sha256: [0; 65] };
+                    assert!(t.get.unwrap()(self.plugin, i, &mut r));
+                    let text = |s: &[c_char]| CStr::from_ptr(s.as_ptr()).to_str().unwrap().to_owned();
+                    assert_eq!(text(&r.library), "");
+                    (text(&r.path), text(&r.sha256), t.optional.unwrap()(self.plugin, i))
+                })
+                .collect()
+        }
+    }
+
+    fn save(&self) -> Vec<u8> {
+        use oscairn_plugin::clap_sys::{ext::state::clap_plugin_state, stream::clap_ostream};
+        unsafe extern "C" fn write(s: *const clap_ostream, p: *const c_void, n: u64) -> i64 {
+            // SAFETY: our stream, its ctx our Vec, and the plugin's bytes.
+            unsafe { (*(*s).ctx.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(p.cast(), n as usize)) };
+            n as i64
+        }
+        let mut out = Vec::new();
+        let stream = clap_ostream { ctx: std::ptr::from_mut(&mut out).cast(), write: Some(write) };
+        // SAFETY: the plugin's call, our stream alive through it.
+        assert!(unsafe { self.table::<clap_plugin_state>(c"clap.state").save.unwrap()(self.plugin, &stream) });
+        out
+    }
+
+    fn load(&self, bytes: &[u8]) -> bool {
+        use oscairn_plugin::clap_sys::{ext::state::clap_plugin_state, stream::clap_istream};
+        unsafe extern "C" fn read(s: *const clap_istream, p: *mut c_void, n: u64) -> i64 {
+            // SAFETY: our stream, its ctx our slice, and the plugin's buffer.
+            unsafe {
+                let rest = &mut *(*s).ctx.cast::<&[u8]>();
+                let n = rest.len().min(n as usize);
+                std::ptr::copy_nonoverlapping(rest.as_ptr(), p.cast(), n);
+                *rest = &rest[n..];
+                n as i64
+            }
+        }
+        let mut rest = bytes;
+        let stream = clap_istream { ctx: std::ptr::from_mut(&mut rest).cast(), read: Some(read) };
+        // SAFETY: as save.
+        unsafe { self.table::<clap_plugin_state>(c"clap.state").load.unwrap()(self.plugin, &stream) }
+    }
+
+    fn set_type(&self, value: f64) {
+        use oscairn_plugin::clap_sys::events::*;
+        use oscairn_plugin::clap_sys::ext::params::clap_plugin_params;
+        let event = clap_event_param_value {
+            header: clap_event_header { size: size_of::<clap_event_param_value>() as u32, time: 0, space_id: 0, type_: CLAP_EVENT_PARAM_VALUE, flags: 0 },
+            param_id: TYPE_PARAM,
+            cookie: std::ptr::null_mut(),
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value,
+        };
+        unsafe extern "C" fn one(_: *const clap_input_events) -> u32 {
+            1
+        }
+        unsafe extern "C" fn get(l: *const clap_input_events, _: u32) -> *const clap_event_header {
+            // SAFETY: our list, its ctx the event.
+            unsafe { (*l).ctx.cast() }
+        }
+        unsafe extern "C" fn push(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+            true
+        }
+        let list = clap_input_events { ctx: std::ptr::from_ref(&event).cast_mut().cast(), size: Some(one), get: Some(get) };
+        let out = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(push) };
+        // SAFETY: the plugin's call, our lists alive through it.
+        unsafe { self.table::<clap_plugin_params>(c"clap.params").flush.unwrap()(self.plugin, &list, &out) }
+    }
+
+    /// Activates, plays a note for 50 blocks of 128 frames and deactivates; `meanwhile` runs after 25 of them.
+    fn sound(&self, meanwhile: impl FnOnce()) -> Vec<f32> {
+        use oscairn_plugin::clap_sys::{audio_buffer::clap_audio_buffer, events::*, process::clap_process};
+        unsafe extern "C" fn size(l: *const clap_input_events) -> u32 {
+            // SAFETY: our list: its ctx is null or the event.
+            u32::from(!unsafe { (*l).ctx }.is_null())
+        }
+        unsafe extern "C" fn get(l: *const clap_input_events, _: u32) -> *const clap_event_header {
+            // SAFETY: as size.
+            unsafe { (*l).ctx.cast() }
+        }
+        unsafe extern "C" fn push(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+            true
+        }
+        let on = clap_event_note {
+            header: clap_event_header { size: size_of::<clap_event_note>() as u32, time: 0, space_id: 0, type_: CLAP_EVENT_NOTE_ON, flags: 0 },
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 48,
+            velocity: 0.8,
+        };
+        let mut meanwhile = Some(meanwhile);
+        let mut all = Vec::new();
+        // SAFETY: CLAP's order of calls on a live plugin; every pointer lives through its call.
+        unsafe {
+            let p = &*self.plugin;
+            assert!(p.activate.unwrap()(p, 48000.0, 1, 128) && p.start_processing.unwrap()(p));
+            for i in 0..50 {
+                if i == 25 {
+                    meanwhile.take().unwrap()();
+                }
+                let mut channels = [[0.0f32; 128]; 2];
+                let [l, r] = &mut channels;
+                let mut data = [l.as_mut_ptr(), r.as_mut_ptr()];
+                let mut out = clap_audio_buffer { data32: data.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+                let ctx = if i % 25 == 0 { std::ptr::from_ref(&on).cast_mut().cast() } else { std::ptr::null_mut() };
+                let in_events = clap_input_events { ctx, size: Some(size), get: Some(get) };
+                let out_events = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(push) };
+                let process = clap_process {
+                    steady_time: -1,
+                    frames_count: 128,
+                    transport: null(),
+                    audio_inputs: null(),
+                    audio_outputs: &mut out,
+                    audio_inputs_count: 0,
+                    audio_outputs_count: 1,
+                    in_events: &in_events,
+                    out_events: &out_events,
+                };
+                p.process.unwrap()(p, &process);
+                all.extend_from_slice(&channels[0]);
+            }
+            p.stop_processing.unwrap()(p);
+            p.deactivate.unwrap()(p);
+        }
+        all
+    }
+}
+
+fn document(id: &str, kind: u32) -> Value {
+    json!({ "format": item::TYPE, "version": 1, "info": { "id": id, "name": "Test", "fits": { "type": kind } }, "source": "modeled",
+            "modes": [{ "ratio": 1, "level": 1, "decay": 1 }, { "ratio": 4.2, "level": 0.5, "decay": 0.5 }], "decay": [3, 1] })
+}
+
+/// An item on disk, in a folder of the test's own.
+fn install(test: &str, id: &str, sha: char, document: &Value) -> Item {
+    let folder = std::env::temp_dir().join(format!("oscairn-ep-{}-{test}", std::process::id())).join(format!("{id}{sha}.oep-model"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("model.json");
+    std::fs::write(&path, document.to_string()).unwrap();
+    Item { id: id.into(), sha256: sha.to_string().repeat(64), path }
+}
+
+#[test]
+fn an_item_is_chosen_played_and_saved() {
+    let item = install("choice", "tubes", 'a', &document("tubes", 0));
+    let named = Some(("tubes".to_owned(), "a".repeat(64)));
+    let h = Hosted::new(vec![install("choice", "tubes", 'a', &document("tubes", 0))]);
+    let built_in = h.sound(|| ());
+    assert_eq!((h.choose(None), h.chosen()), (Ok(()), None));
+    assert!(h.assets().is_empty());
+    let empty = h.save();
+
+    assert_eq!(h.choose(Some(&item)), Ok(()));
+    assert_eq!((h.chosen(), h.lister.dirty.get()), (named.clone(), 2));
+    assert_eq!(h.assets(), [("org.oscairn.ep.model:tubes".to_owned(), "a".repeat(64), true)]);
+    let model = h.sound(|| ());
+    assert_ne!(model, built_in);
+
+    // Chosen while it plays: from the next note.
+    h.choose(None).unwrap();
+    let both = h.sound(|| h.choose(Some(&item)).unwrap());
+    assert_eq!(both[..25 * 128], built_in[..25 * 128]);
+    assert_ne!(both[25 * 128..], built_in[25 * 128..]);
+
+    // The state names it, and another instance finds it; the built-in's state clears it again.
+    let state = h.save();
+    let other = Hosted::new(vec![install("choice", "tubes", 'a', &document("tubes", 0))]);
+    assert!(other.load(&state));
+    assert_eq!((other.chosen(), other.sound(|| ()) == model), (named, true));
+    assert!(other.load(&empty));
+    assert_eq!((other.chosen(), other.sound(|| ()) == built_in), (None, true));
+
+    // With another Type its model does not fit, so the built-in of that Type plays, and the choice stays for the way back.
+    h.set_type(1.0);
+    let reed = Hosted::new(vec![]);
+    reed.set_type(1.0);
+    assert!(h.sound(|| ()) == reed.sound(|| ()));
+    h.set_type(0.0);
+    assert!(h.sound(|| ()) == model);
+}
+
+#[test]
+fn a_refused_item_changes_nothing() {
+    let h = Hosted::new(vec![]);
+    let good = install("refused", "good", 'a', &document("good", 0));
+    h.choose(Some(&good)).unwrap();
+    let refused = |item: &Item, why: &str| {
+        let e = h.choose(Some(item)).unwrap_err();
+        assert!(e.contains(why), "{e:?} does not say {why:?}");
+        assert_eq!(h.chosen().unwrap().0, "good");
+    };
+    refused(&install("refused", "reed", 'b', &document("reed", 1)), "for the Type Reed");
+    refused(&install("refused", "other", 'b', &document("name", 0)), "not other");
+    refused(&Item { path: "/nowhere/model.json".into(), ..install("refused", "x", 'b', &json!({})) }, "/nowhere");
+    refused(&install("refused", "y", 'b', &json!({ "big": "x".repeat(70_000) })), "larger than");
+    for (field, value, why) in [
+        ("version", json!(2), "version 2"),
+        ("format", json!("org.oscairn.organ.voicing"), "not an electric piano"),
+        ("source", json!("sampled"), "newer version"),
+        ("source", json!("other"), "modeled"),
+        ("modes", json!([]), "0 entries"),
+        ("modes", json!([{ "ratio": 2, "level": 1, "decay": 1 }]), "the note itself"),
+        ("modes", json!([{ "ratio": 1, "level": 1, "decay": 0 }]), "modes.decay"),
+        ("reach", json!(1e30), "reach"),
+        ("damper", json!("long"), "invalid type"),
+        ("strings", json!(3), "unknown field"),
+    ] {
+        let mut d = document("bad", 0);
+        d[field] = value;
+        refused(&install("refused", "bad", 'c', &d), why);
+    }
+    assert!(h.choose_as(c"voicing", item::TYPE, None).is_err() && h.choose_as(c"model", "org.oscairn.organ.voicing", None).is_err());
+}
+
+/// RFC 0052, "Which item a state gets".
+#[test]
+fn a_state_gets_the_same_item_then_the_same_contents_then_the_same_id() {
+    let make = |id: &str, sha| install("match", id, sha, &document(id, 0));
+    let h = Hosted::new(vec![]);
+    h.choose(Some(&make("one", 'a'))).unwrap();
+    let state = h.save();
+    let gets = |items: Vec<Item>| {
+        let h = Hosted::new(items);
+        assert!(h.load(&state));
+        let (id, sha) = h.chosen().unwrap();
+        (id, sha.chars().next().unwrap(), h.sound(|| ()) == Hosted::new(vec![]).sound(|| ()))
+    };
+    assert_eq!(gets(vec![make("one", 'b'), make("two", 'a'), make("one", 'a')]), ("one".into(), 'a', false));
+    assert_eq!(gets(vec![make("one", 'b'), make("two", 'a')]), ("two".into(), 'a', false));
+    assert_eq!(gets(vec![make("two", 'c'), make("one", 'b')]), ("one".into(), 'b', false));
+    // Not installed: the built-in plays, and the state goes on naming the item.
+    assert_eq!(gets(vec![make("two", 'c')]), ("one".into(), 'a', true));
+}
+
+// ---- the files beside the build
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(Path::new(ROOT).join(path)).unwrap()
+}
+
+/// By the host's own reader, which is what refuses a layout at install.
+#[test]
+fn the_layout_passes_the_hosts_check_and_shows_every_parameter() {
+    let text = read("Layouts/ep.json");
+    let of = |p: &Param| oscairn_layout::Param { id: p.id, name: p.name.into(), module: p.module.into(), stepped: p.is_stepped(), ..Default::default() };
+    let params: Vec<_> = Ep::PARAMS.iter().map(of).collect();
+    oscairn_layout::check(text.as_bytes(), "ep.json", &params).unwrap();
+    let layout: Value = serde_json::from_str(&text).unwrap();
+    assert!(layout["screen"]["min"]["width"].as_u64() <= Some(640) && layout["screen"]["min"]["height"].as_u64() <= Some(340));
+    let elements: Vec<&Value> = layout["pages"].as_array().unwrap().iter().flat_map(|p| p["elements"].as_array().unwrap()).collect();
+    let mut shown: Vec<u64> = elements.iter().filter_map(|e| e["parameter"]["id"].as_u64()).collect();
+    shown.sort_unstable();
+    assert_eq!(shown, Ep::PARAMS.iter().map(|p| u64::from(p.id)).collect::<Vec<_>>(), "each parameter once");
+    let pickers: Vec<_> = elements.iter().filter(|e| e["element"] == "item-picker").collect();
+    assert_eq!(pickers.len(), 1);
+    assert_eq!((&pickers[0]["id"], &pickers[0]["type"], &pickers[0]["maxVersion"]), (&json!(PICKER), &json!(item::TYPE), &json!(item::VERSION)));
+    assert_eq!(pickers[0]["filter"], json!({ "field": "type", "param": TYPE_PARAM }));
+}
+
+#[test]
+fn the_item_type_is_the_one_the_plugin_reads() {
+    let t: Value = serde_json::from_str(&read("Types/org.oscairn.ep/model.json")).unwrap();
+    assert_eq!((&t["id"], &t["recognize"]["format"]), (&json!(item::TYPE), &json!(item::TYPE)));
+    assert_eq!(t["folder"], "Items/org.oscairn.ep.model");
+    // The host's limits on a suffix.
+    assert_eq!(t["recognize"]["folder"], ".oep-model");
+}
+
+/// The example is what a reader copies: it must load.
+#[test]
+fn the_documented_model_loads() {
+    let text = read("docs/models.md");
+    let example = text.split("```json\n").nth(1).unwrap().split("```").next().unwrap();
+    item::parse(example).unwrap();
+}

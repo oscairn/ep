@@ -1,0 +1,16 @@
+{
+  "format": "oscairn.type",
+  "version": 1,
+  "id": "org.oscairn.ep.model",
+  "name": "EP Model",
+  "plural": "EP Models",
+  "recognize": {
+    "folder": ".oep-model",
+    "document": "model.json",
+    "format": "org.oscairn.ep.model"
+  },
+  "storage": "managed",
+  "folder": "Items/org.oscairn.ep.model",
+  "identity": "id",
+  "fields": []
+}

@@ -1,0 +1,279 @@
+{
+ "format": "oscairn.layout",
+ "version": 1,
+ "screen": {
+  "mode": "full",
+  "min": {
+   "width": 640,
+   "height": 340
+  },
+  "grid": {
+   "columns": 16,
+   "rows": 8
+  }
+ },
+ "pages": [
+  {
+   "id": "tone",
+   "title": "Tone",
+   "elements": [
+    {
+     "element": "list",
+     "label": "Type",
+     "parameter": {
+      "id": 1
+     },
+     "place": {
+      "x": 0,
+      "y": 0,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "item-picker",
+     "id": "model",
+     "type": "org.oscairn.ep.model",
+     "label": "Model",
+     "maxVersion": 1,
+     "filter": {
+      "field": "type",
+      "param": 1
+     },
+     "place": {
+      "x": 8,
+      "y": 0,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Bell",
+     "parameter": {
+      "id": 6
+     },
+     "place": {
+      "x": 0,
+      "y": 1,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Hardness",
+     "parameter": {
+      "id": 5
+     },
+     "place": {
+      "x": 4,
+      "y": 1,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay",
+     "parameter": {
+      "id": 7
+     },
+     "place": {
+      "x": 8,
+      "y": 1,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Velocity",
+     "parameter": {
+      "id": 3
+     },
+     "place": {
+      "x": 12,
+      "y": 1,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "slider",
+     "label": "Level",
+     "parameter": {
+      "id": 2
+     },
+     "place": {
+      "x": 0,
+      "y": 3,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Polyphony",
+     "parameter": {
+      "id": 4
+     },
+     "place": {
+      "x": 8,
+      "y": 3,
+      "w": 8,
+      "h": 1
+     }
+    }
+   ]
+  },
+  {
+   "id": "pickup",
+   "title": "Pickup",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Distance",
+     "parameter": {
+      "id": 8
+     },
+     "place": {
+      "x": 0,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Symmetry",
+     "parameter": {
+      "id": 9
+     },
+     "place": {
+      "x": 4,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    }
+   ]
+  },
+  {
+   "id": "damper",
+   "title": "Damper",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Damper",
+     "parameter": {
+      "id": 10
+     },
+     "place": {
+      "x": 0,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Key-Off Noise",
+     "parameter": {
+      "id": 11
+     },
+     "place": {
+      "x": 4,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    }
+   ]
+  },
+  {
+   "id": "preamp",
+   "title": "Preamp",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Drive",
+     "parameter": {
+      "id": 14
+     },
+     "place": {
+      "x": 0,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Bass",
+     "parameter": {
+      "id": 12
+     },
+     "place": {
+      "x": 4,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Treble",
+     "parameter": {
+      "id": 13
+     },
+     "place": {
+      "x": 8,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tremolo Depth",
+     "parameter": {
+      "id": 15
+     },
+     "place": {
+      "x": 0,
+      "y": 2,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tremolo Rate",
+     "parameter": {
+      "id": 16
+     },
+     "place": {
+      "x": 4,
+      "y": 2,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "list",
+     "label": "Tremolo Mode",
+     "parameter": {
+      "id": 17
+     },
+     "place": {
+      "x": 8,
+      "y": 2,
+      "w": 8,
+      "h": 1
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,31 +1,30 @@
 # Oscairn EP
 
-> **Status: Planned** — Oscairn EP is currently in design and planning. Follow progress on the [roadmap issue](https://github.com/oscairn/ep/issues/1).
+> **Status: in development.** The physical model plays all three Types. Nothing is released yet, and it has not been measured or played on hardware. Follow progress on the [roadmap issue](https://github.com/oscairn/ep/issues/1).
 
-Oscairn EP (`org.oscairn.ep`) is a planned physically modeled and sampled electric piano instrument covering tine, reed, and clavinet sounds for Oscairn.
+Oscairn EP (`org.oscairn.ep`) is a physically modeled electric piano for Oscairn. It needs no samples.
 
-## What it will do
+## The three Types
 
-Oscairn EP is being designed for the core electromechanical keyboard sounds of funk, soul, jazz, R&B, pop, and rock:
+- **Tine**: a struck rod beside a tone bar, heard by a magnetic pickup. Bell at the attack, bark when played hard.
+- **Reed**: a struck steel reed, heard by an electrostatic pickup. Hollow when soft, biting when hard, and shorter.
+- **Clavinet**: a short string struck at its end. Bright and percussive.
 
-- **Tine electric pianos** — bell-like warmth, dynamic bark when played hard, and stereo tremolo/vibrato character.
-- **Reed electric pianos** — woody midrange bite and expressive overdrive response.
-- **Clavinet** — percussive, funky plucked-string attack with pickup and filter switching.
+## The pages
 
-## How it will work
+- **Tone**: the Type and its model, Bell (the upper modes), Hardness (of the hammer), Decay, Velocity (how much it matters), Level and Polyphony. All but Level and Polyphony apply from the next note.
+- **Pickup**: Distance (closer barks more) and Symmetry (at 0 the pickup is centered on the tine and hears the octave). Both can be moved while notes sound.
+- **Damper**: how fast the damper stops a note, and how loud it lands.
+- **Preamp**: Drive, Bass and Treble, and a tremolo that pans (Stereo) or pulses (Mono).
 
-Oscairn EP will combine real-time physical modeling of electromechanical tone generators with optional sampled and hybrid instruments:
+The sustain pedal is continuous: half pressed, the dampers rest lightly, and pressing it again catches what still sounds.
 
-- **Physical modeling core** — models tine, reed, and plucked-string mechanics, pickup geometry, and dynamic bark in real time with zero sample downloads required.
-- **Sampled & hybrid support** — supports sampled and hybrid electric piano packages alongside the physical engine, pairing cleanly with Oscairn Effects (such as amp chains, tremolo, chorus, and phaser).
+## How it works
 
-## Models & customization
+A key throws a hammer at a few damped modes of vibration. A faster hammer touches for less time, which is what brings the upper modes out. How far the part moves goes through its pickup's curve, one for each note and read at twice the sample rate, so a hard strike barks and a chord does not smear. A repeated note strikes the part as it is then moving.
 
-Oscairn EP will ship with a built-in **Oscairn** physical-modeling default so it works out of the box with no extra downloads.
+It is a model of the kind of instrument, not a copy of one: the hammer's push has a fixed shape, the built-in modes come from beam and string theory, and the other built-in values are starting points: not measured from any instrument, and not yet tuned by ear.
 
-Additional tine, reed, and clavinet instruments — modeled, hybrid, or sampled — will install as RFC 0052 model packages under `Items/org.oscairn.ep.model/`.
+## Models
 
-## Further reading
-
-- [Design & roadmap (GitHub Issue #1)](https://github.com/oscairn/ep/issues/1) — architecture notes and implementation milestones.
-- [Repository README](../README.md) — project overview and license details.
+Other electric pianos install as library items and are chosen on the Tone page: [Models](models.md). This version reads modeled ones; hybrid and sampled ones are planned.

@@ -1,0 +1,25 @@
+# Oscairn EP: the physical model (ep-core, no_std) and its CLAP plugin on the Oscairn plugin SDK (ep-clap).
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# The SDK, pinned to the commit of oscairn/oscairn that oscairn/effects uses.
+oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f49206656079f952cb52c6675ab9a90a" }
+# The host's layout reader, for the tests only: the first commit whose reader knows the item-picker.
+oscairn-layout = { git = "https://github.com/oscairn/oscairn", rev = "ac2c4a1be0791c0f791375b712e9bdee87d19014" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
