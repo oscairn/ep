@@ -5,7 +5,7 @@
 //! velocity. The hammer adds to the velocity over its contact time, so a strike starts smoothly and a repeated one
 //! meets the part as it is then moving. The pickup is read at twice the sample rate.
 
-use crate::model::{Model, MODES};
+use crate::model::{Kind, Model, MODES};
 use crate::{Note, CHUNK};
 use core::f32::consts::{LN_10, PI};
 use libm::{cosf, expf, fabsf, powf, sinf};
@@ -137,8 +137,13 @@ impl Voice {
         self.turn = self.free;
         self.half = self.free_half;
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
-        // Low notes swing wider, so they bark sooner.
-        self.reach = model.reach * powf(261.63 / hz, 0.3).clamp(0.4, 1.8);
+        // Low notes swing wider, so they bark sooner while treble stays crystalline.
+        let (slope, lo, hi) = match model.kind {
+            Kind::Tine => (0.62, 0.30, 2.1),
+            Kind::Reed => (0.55, 0.35, 2.0),
+            Kind::Clavinet => (0.30, 0.40, 1.8),
+        };
+        self.reach = model.reach * powf(261.63 / hz, slope).clamp(lo, hi);
         self.offset = model.offset;
         if model.corner > 0.0 {
             self.leak = expf(-PI * model.corner / rate);
@@ -155,7 +160,8 @@ impl Voice {
         let hz = frequency(self.note.key);
         // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
         // than 0.7 of a period, where the push would begin to cancel the note itself.
-        let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), -0.35);
+        let vel_exp = if model.kind == Kind::Tine { -0.62 } else { -0.38 };
+        let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), vel_exp);
         let contact = (model.contact * 1e-3 * soft * powf(261.63 / hz, 0.75)).min(0.7 / hz);
         let n = ((contact * rate) as usize).max(2);
         let step = PI / n as f32;
@@ -267,27 +273,16 @@ impl Voice {
     fn hear(&mut self, x: &mut [f32], pickup: Pickup) {
         let (reach, offset) = (self.reach * pickup.reach, self.offset * pickup.offset);
         if self.leak > 0.0 {
-            let asym = (0.35 + 0.65 * offset).clamp(0.1, 2.0);
+            // Electrostatic comb-slot pickup: fringe-field capacitance of the reed passing through a polarized comb
+            // slot, plus direct capacitive coupling to the chassis. Heard directly above `corner` (no differentiation),
+            // giving warm, woody H2 + H3 + H5 bark without magnetic treble boost.
+            let rest = 1.0 + offset * offset;
             let cap = |x: f32| {
                 let d = reach * x;
-                // Keep the electrostatic inverse-gap curve 1/(1 - a) exact through normal strikes,
-                // only softening smoothly above |a| > 0.62 so it never approaches the pole at 1.
-                let raw = asym * d;
-                let mag = fabsf(raw);
-                let a = if mag <= 0.62 {
-                    raw
-                } else {
-                    let over = mag - 0.62;
-                    let lim = 0.62 + 0.18 * over / (0.18 + over);
-                    if raw < 0.0 {
-                        -lim
-                    } else {
-                        lim
-                    }
-                };
-                d / (1.0 - a)
+                let u = d + offset;
+                -d * (d + 2.0 * offset) / (rest * (1.0 + u * u)) - 0.12 * d
             };
-            let scale = self.scale / (reach + 0.2);
+            let scale = self.scale / (reach * 2.0 * offset / (rest * rest) + 0.12 * reach + 0.25);
             let mut before = cap(self.last);
             self.last = x[x.len() - 1];
             for v in x.iter_mut() {

@@ -110,8 +110,8 @@ impl Preamp {
         self.halve(bus, &mut mono[..n]);
 
         let (low, high, dc) = (follow(180.0, self.rate), follow(2200.0, self.rate), follow(8.0, self.rate));
-        let (tine_lp, tine_body) = (follow(4200.0, self.rate), follow(320.0, self.rate));
-        let (reed_hp, reed_lp, reed_mlo, reed_mhi) = (follow(100.0, self.rate), follow(3500.0, self.rate), follow(550.0, self.rate), follow(1300.0, self.rate));
+        let (tine_lp, tine_body) = (follow(3400.0, self.rate), follow(280.0, self.rate));
+        let (reed_hp, reed_lp, reed_mlo, reed_mhi) = (follow(95.0, self.rate), follow(3200.0, self.rate), follow(520.0, self.rate), follow(1400.0, self.rate));
         let mut peak = 0.0f32;
         for i in 0..n {
             let at = (i + 1) as f32 * step;
@@ -124,7 +124,7 @@ impl Preamp {
                 Kind::Tine => {
                     self.v_lp += tine_lp * (x - self.v_lp);
                     self.v_mid_lo += tine_body * (self.v_lp - self.v_mid_lo);
-                    self.v_lp + 0.22 * self.v_mid_lo
+                    self.v_lp + 0.28 * self.v_mid_lo
                 }
                 Kind::Reed => {
                     self.v_hp += reed_hp * (x - self.v_hp);
@@ -132,7 +132,7 @@ impl Preamp {
                     self.v_lp += reed_lp * (hp - self.v_lp);
                     self.v_mid_lo += reed_mlo * (self.v_lp - self.v_mid_lo);
                     self.v_mid_hi += reed_mhi * (self.v_lp - self.v_mid_hi);
-                    self.v_lp + 0.85 * (self.v_mid_hi - self.v_mid_lo)
+                    self.v_lp + 0.55 * (self.v_mid_hi - self.v_mid_lo)
                 }
                 Kind::Clavinet => x,
             };

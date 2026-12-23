@@ -83,42 +83,42 @@ impl Model {
             Kind::Tine => {
                 let tine = [
                     mode(1.0, 1.0, 1.0),
-                    mode(1.0015, 0.18, 0.25),
-                    mode(2.76, 0.012, 0.035),
-                    mode(5.40, 0.008, 0.025),
-                    mode(6.52, 0.055, 0.042),
-                    mode(18.71, 0.015, 0.02),
-                    mode(37.3, 0.005, 0.01),
+                    mode(1.0012, 0.16, 0.22),
+                    mode(2.76, 0.014, 0.028),
+                    mode(5.40, 0.009, 0.020),
+                    mode(6.52, 0.12, 0.020),
+                    mode(18.71, 0.016, 0.009),
+                    mode(37.3, 0.004, 0.005),
                 ];
                 modes[..tine.len()].copy_from_slice(&tine);
                 Model {
                     kind,
                     modes,
-                    decay: [16.0, 2.5],
-                    contact: 1.4,
-                    reach: 0.65,
-                    offset: 0.85,
+                    decay: [34.0, 5.5],
+                    contact: 0.72,
+                    reach: 1.44,
+                    offset: 0.54,
                     corner: 0.0,
                     damper: 0.12,
-                    thump: Thump { level: 0.0045, hz: 95.0, decay: 0.028, noise_hz: 500.0 },
-                    level: 0.36,
+                    thump: Thump { level: 0.004, hz: 95.0, decay: 0.028, noise_hz: 500.0 },
+                    level: 0.34,
                 }
             }
-            // A clamped beam with a heavier tip, a fifth of its own mass. Its harmonics come from the pickup.
+            // A clamped beam with a heavier tip, a fifth of its own mass. Its harmonics come from the comb-slot pickup.
             Kind::Reed => {
-                let reed = [mode(1.0, 1.0, 1.0), mode(6.80, 0.14, 0.035), mode(20.5, 0.035, 0.015), mode(41.4, 0.01, 0.008)];
+                let reed = [mode(1.0, 1.0, 1.0), mode(6.80, 0.11, 0.022), mode(20.5, 0.025, 0.010), mode(41.4, 0.008, 0.005)];
                 modes[..reed.len()].copy_from_slice(&reed);
                 Model {
                     kind,
                     modes,
-                    decay: [5.5, 0.85],
-                    contact: 0.65,
-                    reach: 0.72,
-                    offset: 1.0,
+                    decay: [14.0, 1.8],
+                    contact: 0.55,
+                    reach: 1.65,
+                    offset: 0.48,
                     corner: 90.0,
                     damper: 0.09,
-                    thump: Thump { level: 0.0045, hz: 140.0, decay: 0.026, noise_hz: 580.0 },
-                    level: 0.32,
+                    thump: Thump { level: 0.004, hz: 140.0, decay: 0.026, noise_hz: 580.0 },
+                    level: 0.52,
                 }
             }
             // A string struck at its end, so every harmonic moves as 1/n, heard by a pickup at a ninth of its length.

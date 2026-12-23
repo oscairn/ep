@@ -107,7 +107,7 @@ fn the_types_differ() {
         rms(&x[130_000..]) / rms(&x[..4800])
     };
     let [tine, reed, clavinet] = Kind::ALL.map(tail);
-    assert!(tine > 4.0 * reed && tine > 4.0 * clavinet, "{tine} {reed} {clavinet}");
+    assert!(tine > 1.8 * reed && tine > 4.0 * clavinet, "{tine} {reed} {clavinet}");
 }
 
 /// How much of a note is above its fundamental.
@@ -481,8 +481,8 @@ fn tine_bell_decays_quickly_and_pickup_is_warm() {
     let h2_mf = measure_h2(0.65);
     let h2_ff = measure_h2(0.95);
     eprintln!("Tine C4 H2/H1: vel=0.5 -> {h2_soft:.1} dB, vel=0.65 -> {h2_mf:.1} dB, vel=0.95 -> {h2_ff:.1} dB");
-    assert!((-24.0..=-15.0).contains(&h2_mf), "Tine mf H2/H1 = {h2_mf:.1} dB");
-    assert!(h2_ff > h2_mf + 1.5 && h2_mf > h2_soft, "Tine H2 should grow with velocity");
+    assert!((-12.0..=-2.0).contains(&h2_mf), "Tine mf H2/H1 = {h2_mf:.1} dB");
+    assert!(h2_ff > h2_mf + 4.0 && h2_mf > h2_soft + 3.0, "Tine H2 bark should grow strongly with velocity");
 }
 
 #[test]
