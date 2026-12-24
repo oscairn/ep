@@ -10,6 +10,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 
 - `0.1.0`: initial release (built-in Oscairn Tine, Reed, and Clavinet models; `oscairn-plugin` CLAP state).
 - `0.2.0`: tuned Tine/Reed voicing and key-off damper thump (same CLAP state format and parameter layout as `0.1.0`).
+- `0.3.0`: sampled and hybrid models, pitch bend, sostenuto and 256 voices.
 
 ## The files
 
