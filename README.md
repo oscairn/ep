@@ -15,6 +15,7 @@ A physically modeled and sampled electric piano (tine, reed, clavinet) CLAP inst
 cargo test --workspace
 cargo build --release -p oscairn-ep   # target/release/liboscairn_ep.{so,dylib} or oscairn_ep.dll: rename to oscairn-ep.clap
 python3 tools/release/init_library.py oscairn-ep.clap oscairn-ep-init.olib
+cargo run --release -p oscairn-ep-core --example bench   # µs a 128-frame block at 0 to 256 voices, and chord peaks in dBFS
 ```
 
 - `crates/ep-core`: the physical model, `no_std`, with no allocation.

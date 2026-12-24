@@ -295,30 +295,18 @@ impl Voice {
         }
     }
 
-    /// Adds the voice to `bus`, two values a frame. True once it has ended.
-    pub fn render(&mut self, bus: &mut [f32], pickup: Pickup, bank: Option<&SampleBank>) -> bool {
-        let mut x = [0.0f32; 2 * CHUNK];
-        let x = &mut x[..bus.len()];
+    /// The modeled part's sound at twice the rate into `x`, all but an electrostatic pickup's high-pass ([`Batch`]).
+    fn sound(&mut self, x: &mut [f32], pickup: Pickup) {
         if self.use_modeled {
             let pushed = self.push_left.min(x.len() / 2);
-            let (first, rest) = x.split_at_mut(2 * pushed);
-            match self.groups {
-                1 => {
-                    self.vibrate::<1, true>(first);
-                    self.vibrate::<1, false>(rest);
-                }
-                2 => {
-                    self.vibrate::<2, true>(first);
-                    self.vibrate::<2, false>(rest);
-                }
-                _ => {
-                    self.vibrate::<GROUPS, true>(first);
-                    self.vibrate::<GROUPS, false>(rest);
-                }
-            }
+            self.vibrate(x, pushed);
             self.push_left -= pushed;
             self.hear(x, pickup);
         }
+    }
+
+    /// Adds the samples, then the whole voice to `bus`, two values a frame. True once it has ended.
+    fn finish(&mut self, x: &mut [f32], bus: &mut [f32], bank: Option<&SampleBank>) -> bool {
         if self.sample.active {
             if let Some(bank) = bank {
                 let half_damper = if self.damper == 0.0 { 1.0 } else { expf(-0.5 * self.damp_rate * self.damper) };
@@ -330,11 +318,19 @@ impl Voice {
         let vol_from = self.volume;
         let vol_to = self.volume_target;
         let frames = (bus.len() / 2) as f32;
-        let vol_step = if frames > 0.0 { (vol_to - vol_from) / frames } else { 0.0 };
-        for (i, (out, &y)) in bus.iter_mut().zip(x.iter()).enumerate() {
-            let t = 0.5 * i as f32;
-            let gain = (self.fade - self.fade_step * t).max(0.0) * (vol_from + vol_step * t);
-            *out += y * gain;
+        if self.fade_step == 0.0 && vol_from == vol_to {
+            // The ramp below with both steps 0, the same to the bit: the usual case, and one that vectorizes.
+            let gain = self.fade.max(0.0) * vol_from;
+            for (out, &y) in bus.iter_mut().zip(x.iter()) {
+                *out += y * gain;
+            }
+        } else {
+            let vol_step = if frames > 0.0 { (vol_to - vol_from) / frames } else { 0.0 };
+            for (i, (out, &y)) in bus.iter_mut().zip(x.iter()).enumerate() {
+                let t = 0.5 * i as f32;
+                let gain = (self.fade - self.fade_step * t).max(0.0) * (vol_from + vol_step * t);
+                *out += y * gain;
+            }
         }
         self.volume = vol_to;
         self.fade -= self.fade_step * frames;
@@ -343,34 +339,32 @@ impl Voice {
         self.fade <= 0.0 || (modeled_done && !self.sample.active)
     }
 
-    /// The displacement at each frame and half a frame later.
-    fn vibrate<const G: usize, const PUSHED: bool>(&mut self, x: &mut [f32]) {
-        // Copies the compiler can keep in registers.
-        let (mut re, mut im) = (self.re, self.im);
-        let ([c, s], gain, [hc, hs]) = (self.turn, self.gain, self.half);
+    /// The displacement at each frame and half a frame later; the hammer pushes for the first `pushed` frames.
+    fn vibrate(&mut self, x: &mut [f32], pushed: usize) {
+        let frames = x.len() / 2;
+        let mut push = [0.0f32; CHUNK];
         let [mut y1, mut y2] = self.push;
-        for frame in x.chunks_exact_mut(2) {
-            let mut push = 0.0;
-            if PUSHED {
-                push = self.push_step * y1 - y2;
-                y2 = y1;
-                y1 = push;
-            }
-            let (mut now, mut then) = ([0.0f32; LANES], [0.0f32; LANES]);
-            for g in 0..G {
-                for l in 0..LANES {
-                    let r = if PUSHED { re[g][l] + push } else { re[g][l] };
-                    let i = im[g][l];
-                    now[l] += gain[g][l] * i;
-                    then[l] += hc[g][l] * i + hs[g][l] * r;
-                    re[g][l] = r * c[g][l] - i * s[g][l];
-                    im[g][l] = r * s[g][l] + i * c[g][l];
-                }
-            }
+        for p in &mut push[..pushed] {
+            *p = self.push_step * y1 - y2;
+            y2 = y1;
+            y1 = *p;
+        }
+        self.push = [y1, y2];
+        // Each group's four modes over the whole run, then the next group's: a loop the compiler can vectorize. The
+        // sums are made in the same order as a frame at a time, so the result is the same to the bit.
+        let mut sum = [[[0.0f32; LANES]; 2]; CHUNK];
+        let sum = &mut sum[..frames];
+        for g in 0..self.groups {
+            let k = Coefficients { c: self.turn[0][g], s: self.turn[1][g], gain: self.gain[g], hc: self.half[0][g], hs: self.half[1][g] };
+            let (re, im) = (&mut self.re[g], &mut self.im[g]);
+            let (first, rest) = sum.split_at_mut(pushed);
+            k.run::<true>(re, im, first, &push[..pushed]);
+            k.run::<false>(re, im, rest, &[]);
+        }
+        for (frame, [now, then]) in x.chunks_exact_mut(2).zip(sum.iter()) {
             frame[0] = now[0] + now[1] + (now[2] + now[3]);
             frame[1] = then[0] + then[1] + (then[2] + then[3]);
         }
-        (self.re, self.im, self.push) = (re, im, [y1, y2]);
     }
 
     /// The pickup, in place: a magnetic pickup hears the change of flux `1 / (1 + u^2)` at a distance `u` from its
@@ -388,20 +382,17 @@ impl Voice {
                 -d * (d + 2.0 * offset) / (rest * (1.0 + u * u)) - 0.12 * d
             };
             let scale = self.scale / (reach * 2.0 * offset / (rest * rest) + 0.12 * reach + 0.25);
-            let mut before = cap(self.last);
+            let mut heard = [0.0f32; 2 * CHUNK + 1];
+            let heard = &mut heard[..=x.len()];
+            heard[0] = cap(self.last);
             self.last = x[x.len() - 1];
-            for v in x.iter_mut() {
-                *v = cap(*v);
+            for (h, &v) in heard[1..].iter_mut().zip(x.iter()) {
+                *h = cap(v);
             }
-            for v in x.iter_mut() {
-                let now = *v;
-                *v = scale * (now - before);
-                before = now;
+            for (v, h) in x.iter_mut().zip(heard.windows(2)) {
+                *v = scale * (h[1] - h[0]);
             }
-            for v in x.iter_mut() {
-                self.heard = self.leak * self.heard + *v;
-                *v = self.heard;
-            }
+            // The high-pass, `heard = leak * heard + x`, follows in `Batch::flush`.
             return;
         }
         // The flux less its value at rest, in a form that keeps a small movement's precision.
@@ -413,15 +404,15 @@ impl Voice {
         // Levels the pickup's sensitivity over its positions, not fully: a close pickup is still a little louder.
         let scale = self.scale / (reach * 2.0 * offset / (rest * rest) + 0.35 * reach + 0.1);
         // The last value again, with the pickup where it is now: a moving pickup makes no click.
-        let mut before = flux(self.last);
+        let mut heard = [0.0f32; 2 * CHUNK + 1];
+        let heard = &mut heard[..=x.len()];
+        heard[0] = flux(self.last);
         self.last = x[x.len() - 1];
-        for v in x.iter_mut() {
-            *v = flux(*v);
+        for (h, &v) in heard[1..].iter_mut().zip(x.iter()) {
+            *h = flux(v);
         }
-        for v in x.iter_mut() {
-            let now = *v;
-            *v = scale * (now - before);
-            before = now;
+        for (v, h) in x.iter_mut().zip(heard.windows(2)) {
+            *v = scale * (h[1] - h[0]);
         }
     }
 
@@ -442,6 +433,97 @@ impl Voice {
             self.heard = 0.0;
         }
         self.swing = (swing * self.reach).max(self.sample.level());
+    }
+}
+
+/// Up to four voices rendered side by side, so that their electrostatic pickups' high-passes, each a long chain of steps
+/// that wait on the one before, overlap. Each voice's sound is the same to the bit, and the voices reach the bus in turn.
+pub struct Batch {
+    at: [usize; LANES],
+    x: [[f32; 2 * CHUNK]; LANES],
+    count: usize,
+}
+
+impl Batch {
+    pub const EMPTY: Batch = Batch { at: [0; LANES], x: [[0.0; 2 * CHUNK]; LANES], count: 0 };
+
+    /// Adds voice `i` to `bus`, now or with the voices after it; `ended` is given each one that is over.
+    pub fn render(&mut self, voices: &mut [Voice], i: usize, bus: &mut [f32], pickup: Pickup, bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
+        if !(voices[i].use_modeled && voices[i].leak > 0.0) {
+            self.flush(voices, bus, bank, ended);
+            let mut x = [0.0f32; 2 * CHUNK];
+            let x = &mut x[..bus.len()];
+            let v = &mut voices[i];
+            v.sound(x, pickup);
+            if v.finish(x, bus, bank) {
+                ended(v);
+            }
+            return;
+        }
+        // Modeled, so `sound` writes every value.
+        voices[i].sound(&mut self.x[self.count][..bus.len()], pickup);
+        self.at[self.count] = i;
+        self.count += 1;
+        if self.count == LANES {
+            self.flush(voices, bus, bank, ended);
+        }
+    }
+
+    /// Finishes the voices waiting. A lane with no voice runs with nothing to keep, and is not read.
+    pub fn flush(&mut self, voices: &mut [Voice], bus: &mut [f32], bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
+        if self.count == 0 {
+            return;
+        }
+        let n = bus.len();
+        let (mut heard, mut leak) = ([0.0f32; LANES], [0.0f32; LANES]);
+        for k in 0..self.count {
+            (heard[k], leak[k]) = (voices[self.at[k]].heard, voices[self.at[k]].leak);
+        }
+        for t in 0..n {
+            for k in 0..LANES {
+                heard[k] = leak[k] * heard[k] + self.x[k][t];
+                self.x[k][t] = heard[k];
+            }
+        }
+        for k in 0..self.count {
+            let v = &mut voices[self.at[k]];
+            v.heard = heard[k];
+            if v.finish(&mut self.x[k][..n], bus, bank) {
+                ended(v);
+            }
+        }
+        self.count = 0;
+    }
+}
+
+/// One group's rotation and outputs, for [`Voice::vibrate`].
+struct Coefficients {
+    c: [f32; LANES],
+    s: [f32; LANES],
+    gain: [f32; LANES],
+    hc: [f32; LANES],
+    hs: [f32; LANES],
+}
+
+impl Coefficients {
+    /// Adds the group's displacement now and half a frame later to `sum`, a frame at a time.
+    #[inline(always)]
+    fn run<const PUSHED: bool>(&self, re: &mut [f32; LANES], im: &mut [f32; LANES], sum: &mut [[[f32; LANES]; 2]], push: &[f32]) {
+        let Coefficients { c, s, gain, hc, hs } = *self;
+        let (mut r0, mut i0) = (*re, *im);
+        for (f, [now, then]) in sum.iter_mut().enumerate() {
+            let (mut r1, mut i1) = ([0.0f32; LANES], [0.0f32; LANES]);
+            for l in 0..LANES {
+                let r = if PUSHED { r0[l] + push[f] } else { r0[l] };
+                let i = i0[l];
+                now[l] += gain[l] * i;
+                then[l] += hc[l] * i + hs[l] * r;
+                r1[l] = r * c[l] - i * s[l];
+                i1[l] = r * s[l] + i * c[l];
+            }
+            (r0, i0) = (r1, i1);
+        }
+        (*re, *im) = (r0, i0);
     }
 }
 

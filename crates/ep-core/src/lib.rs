@@ -19,7 +19,7 @@ use alloc::vec;
 pub use model::{Kind, Mode, Model, Thump, MODES};
 use preamp::{Mechanics, Preamp};
 pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
-use voice::{Pickup, State, Strike, Voice};
+use voice::{Batch, Pickup, State, Strike, Voice};
 
 /// The most notes that sound at once.
 pub const MAX_POLYPHONY: usize = 256;
@@ -392,18 +392,25 @@ impl Engine {
             let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
             let smooth = (n as f32 / (0.005 * self.rate)).min(1.0);
             let bank = self.installed.as_deref().and_then(|m| m.samples.as_ref());
-            for v in self.voices.iter_mut().filter(|v| v.state != State::Free) {
+            let mut batch = Batch::EMPTY;
+            let mut over = |v: &mut Voice| {
+                v.state = State::Free;
+                ended(v.note);
+            };
+            for i in 0..self.voices.len() {
+                let v = &mut self.voices[i];
+                if v.state == State::Free {
+                    continue;
+                }
                 let target = if v.held || v.sostenuto { 0.0 } else { up };
                 let next = v.damper() + (target - v.damper()) * smooth;
                 v.set_damper(if libm::fabsf(target - next) < 1e-4 { target } else { next });
                 let pitch_target = bend_semitones + v.note_tuning;
                 let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
                 v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
-                if v.render(bus, self.pickup, bank) {
-                    v.state = State::Free;
-                    ended(v.note);
-                }
+                batch.render(&mut self.voices, i, bus, self.pickup, bank, &mut over);
             }
+            batch.flush(&mut self.voices, bus, bank, &mut over);
             if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
                 if let Some(next_model) = self.next.take() {
                     self.old = core::mem::replace(&mut self.installed, next_model);
