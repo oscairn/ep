@@ -27,6 +27,7 @@ use std::sync::Arc;
 pub const TYPE_PARAM: u32 = 1;
 
 pub struct Ep {
+    host: Host,
     /// While active.
     engine: Option<Box<Engine>>,
     shared: Arc<Shared>,
@@ -77,8 +78,10 @@ impl Ep {
     fn current(&mut self, params: &Params) -> Option<&mut Engine> {
         let engine = self.engine.as_deref_mut()?;
         engine.set(settings(params));
-        if let Some(model) = self.shared.take() {
-            engine.set_model(model);
+        if !engine.is_changing() {
+            if let Some(model) = self.shared.take() {
+                engine.set_loaded_model(model);
+            }
         }
         Some(engine)
     }
@@ -129,20 +132,21 @@ impl Plugin for Ep {
     const VOICE_BUDGET: bool = true;
     const HONORS_VOLUME: bool = true;
 
-    fn new(_host: Host) -> Ep {
-        Ep { engine: None, shared: Shared::starting(), voice_limit: 0 }
+    fn new(host: Host) -> Ep {
+        Ep { host, engine: None, shared: Shared::starting(), voice_limit: 0 }
     }
     fn accepts_rate(rate: f64) -> bool {
         (8000.0..=384_000.0).contains(&rate)
     }
     fn activate(&mut self, rate: f64, _max_frames: u32) {
         let mut engine = Box::new(Engine::new(rate as f32, Settings::default()));
-        engine.set_model(self.shared.model());
+        engine.set_loaded_model(self.shared.model());
         engine.set_voice_limit(self.voice_limit);
         self.engine = Some(engine);
     }
     fn deactivate(&mut self) {
         self.engine = None;
+        self.shared.collect();
     }
     fn reset(&mut self) {
         if let Some(engine) = &mut self.engine {
@@ -198,6 +202,13 @@ impl Plugin for Ep {
         for n in &over[..count] {
             end(block, *n, frames);
         }
+        if let Some(old) = self.engine.as_deref_mut().and_then(Engine::retired) {
+            self.shared.give_back(old);
+            self.host.request_callback();
+        }
+    }
+    fn on_main_thread(&mut self) {
+        self.shared.collect();
     }
     fn status(&self, _input_silent: bool) -> Status {
         if self.engine.as_ref().is_none_or(|e| e.quiet()) {
@@ -223,12 +234,15 @@ impl Plugin for Ep {
         Ok(())
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        Some(Memory { shared_bytes: 0, context_bytes: std::mem::size_of::<Engine>() as u64, asset_bytes: 0 })
+        Some(Memory { shared_bytes: 0, context_bytes: std::mem::size_of::<Engine>() as u64, asset_bytes: self.shared.sample_bytes() })
     }
     fn assets(&self, out: &mut Vec<Asset>) {
         if let Some(Item { id, sha256 }) = self.shared.item() {
             // The built-in model plays without it.
             out.push(Asset { library: String::new(), path: format!("{}:{id}", item::TYPE), sha256, optional: true });
+        }
+        for dep in self.shared.deps() {
+            out.push(Asset { library: String::new(), path: dep.path, sha256: dep.sha256, optional: true });
         }
     }
     fn set_voice_limits(&mut self, limit: u32, contexts: &[VoiceContext]) {

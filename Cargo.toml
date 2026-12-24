@@ -13,6 +13,10 @@ rust-version = "1.95"
 oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f49206656079f952cb52c6675ab9a90a" }
 # The host's layout reader, for the tests only: the first commit whose reader knows the item-picker.
 oscairn-layout = { git = "https://github.com/oscairn/oscairn", rev = "ac2c4a1be0791c0f791375b712e9bdee87d19014" }
+# Sample storage and pack/waveform reading, shared with the Sampler.
+oscairn-sample-playback = { git = "https://github.com/oscairn/sampler", rev = "548cc41d525bbe0143b8d63dc7aa4f93712b9f11", default-features = false }
+oscairn-sample-io = { git = "https://github.com/oscairn/sampler", rev = "548cc41d525bbe0143b8d63dc7aa4f93712b9f11" }
+samplepack = { git = "https://github.com/oscairn/sampler", rev = "548cc41d525bbe0143b8d63dc7aa4f93712b9f11", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

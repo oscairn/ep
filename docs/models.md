@@ -33,7 +33,9 @@ The values show the format; they are no real instrument's.
 | Field | Range | What it is |
 | --- | --- | --- |
 | `info.fits.type` | 0, 1, 2 | The Type it is for: Tine, Reed or Clavinet. The picker shows it for that Type only |
-| `source` | `modeled` | `hybrid` and `sampled` are reserved: this version refuses them |
+| `source` | `modeled`, `hybrid`, `sampled` | `hybrid` layers `.owf`/`.osp` recordings with the physical modes through the preamp/tremolo/damper; `sampled` plays recordings directly through the preamp/tremolo/damper |
+| `notes.waveform` | 64-hex id or relative `.owf` path | Required for `hybrid` and `sampled`, refused for `modeled`. Maps keys and velocities to `.osp` samples |
+| `notes.level` | 0 to 4 | Optional gain of the sampled layer (default 1.0) |
 | `modes` | 1 to 12 | The vibrating part's modes, the note itself first (`ratio` 1, `level` 1) |
 | `modes[].ratio` | 0.1 to 200 | The mode's frequency over the note's |
 | `modes[].level` | -4 to 4 | How far an ideal impulse moves it, over the first mode |
