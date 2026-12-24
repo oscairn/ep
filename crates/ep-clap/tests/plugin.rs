@@ -145,7 +145,7 @@ fn the_parameters_are_permanent() {
         (1, "Type", 0.0, 2.0, 0.0),
         (2, "Level", -48.0, 12.0, 0.0),
         (3, "Velocity", 0.0, 1.0, 0.5),
-        (4, "Polyphony", 1.0, 64.0, 64.0),
+        (4, "Polyphony", 1.0, 256.0, 256.0),
         (5, "Hardness", 0.0, 1.0, 0.5),
         (6, "Bell", 0.0, 1.0, 0.5),
         (7, "Decay", 0.0, 1.0, 0.5),
@@ -892,4 +892,86 @@ fn sampled_and_hybrid_models_load_play_report_assets_and_never_allocate_on_audio
         assert_eq!(h.chosen(), None);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn polyphony_256_voices_memory_and_voice_budget() {
+    use oscairn_plugin::clap_sys::{audio_buffer::clap_audio_buffer, events::*, process::clap_process};
+    let h = Hosted::new(vec![]);
+    let mem_ext = h.table::<sys::oscairn_plugin_memory>(sys::ids::OSCAIRN_EXT_MEMORY);
+    let vb = h.table::<sys::oscairn_plugin_voice_budget>(sys::ids::OSCAIRN_EXT_VOICE_BUDGET);
+    // SAFETY: live plugin, called in CLAP order on this test thread.
+    unsafe {
+        let mut mem = sys::oscairn_memory_t::default();
+        assert!(mem_ext.estimate.unwrap()(h.plugin, 48_000.0, 128, &mut mem));
+        assert_eq!(mem.context_bytes, oscairn_ep_core::Engine::BYTES as u64);
+
+        let p = &*h.plugin;
+        assert!(p.activate.unwrap()(p, 48000.0, 1, 128) && p.start_processing.unwrap()(p));
+
+        let notes_in: Vec<clap_event_note> = (0..260)
+            .map(|i| clap_event_note {
+                header: clap_event_header { size: size_of::<clap_event_note>() as u32, time: 0, space_id: 0, type_: CLAP_EVENT_NOTE_ON, flags: 0 },
+                note_id: 1000 + i,
+                port_index: 0,
+                channel: (i / 128) as i16,
+                key: (i % 128) as i16,
+                velocity: 0.75,
+            })
+            .collect();
+
+        unsafe extern "C" fn size(l: *const clap_input_events) -> u32 {
+            // SAFETY: ctx is null or points to Vec<clap_event_note>.
+            unsafe { (*l).ctx.cast::<Vec<clap_event_note>>().as_ref().map_or(0, |v| v.len() as u32) }
+        }
+        unsafe extern "C" fn get(l: *const clap_input_events, i: u32) -> *const clap_event_header {
+            // SAFETY: as size.
+            let p = unsafe { &*(*l).ctx.cast::<Vec<clap_event_note>>() };
+            std::ptr::from_ref(&p[i as usize]).cast()
+        }
+        unsafe extern "C" fn push(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+            true
+        }
+
+        let run_block = |events: Option<&Vec<clap_event_note>>| {
+            let mut channels = [[0.0f32; 128]; 2];
+            let [l, r] = &mut channels;
+            let mut data = [l.as_mut_ptr(), r.as_mut_ptr()];
+            let mut out = clap_audio_buffer { data32: data.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+            let ctx = events.map_or(std::ptr::null_mut(), |v| std::ptr::from_ref(v).cast_mut().cast());
+            let in_events = clap_input_events { ctx, size: Some(size), get: Some(get) };
+            let out_events = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(push) };
+            let process = clap_process {
+                steady_time: -1,
+                frames_count: 128,
+                transport: null(),
+                audio_inputs: null(),
+                audio_outputs: &mut out,
+                audio_inputs_count: 0,
+                audio_outputs_count: 1,
+                in_events: &in_events,
+                out_events: &out_events,
+            };
+            p.process.unwrap()(p, &process);
+        };
+
+        run_block(Some(&notes_in));
+        for _ in 0..8 {
+            run_block(None);
+        }
+        let mut cost = -1.0;
+        assert_eq!(vb.active_voices.unwrap()(h.plugin, &mut cost), 256);
+        let mut reported = [sys::oscairn_voice_budget_note::default(); 256];
+        assert_eq!(vb.notes.unwrap()(h.plugin, reported.as_mut_ptr(), 256), 256);
+
+        // Voice-budget cap brings 256 voices down cleanly (e.g. FANTOM-0 CPU budget).
+        vb.set_limits.unwrap()(h.plugin, 32, null(), 0);
+        for _ in 0..8 {
+            run_block(None);
+        }
+        assert_eq!(vb.active_voices.unwrap()(h.plugin, &mut cost), 32);
+
+        p.stop_processing.unwrap()(p);
+        p.deactivate.unwrap()(p);
+    }
 }

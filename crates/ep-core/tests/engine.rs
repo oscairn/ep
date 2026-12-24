@@ -319,7 +319,7 @@ fn notes_are_given_up_in_order_and_every_one_ends_once() {
     let mut rig = Rig::new(of(Kind::Reed));
     let mut sent = Vec::new();
     for i in 0..300 {
-        let n = Note { id: 1000 + i, port: 0, channel: 0, key: (i % 128) as i16 };
+        let n = Note { id: 1000 + i, port: 0, channel: (i / 128) as i16, key: (i % 128) as i16 };
         let ended = &mut rig.ended;
         rig.engine.note_on(n, 0.9, |n| ended.push(n.id));
         sent.push(n.id);

@@ -15,13 +15,14 @@ mod sampled;
 mod voice;
 
 use alloc::boxed::Box;
+use alloc::vec;
 pub use model::{Kind, Mode, Model, Thump, MODES};
 use preamp::{Mechanics, Preamp};
 pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
 use voice::{Pickup, State, Strike, Voice};
 
 /// The most notes that sound at once.
-pub const MAX_POLYPHONY: usize = 64;
+pub const MAX_POLYPHONY: usize = 256;
 /// Room for that many, and for the ones they replace to fade.
 const VOICES: usize = MAX_POLYPHONY + 16;
 /// The engine works in runs of at most this many frames.
@@ -84,7 +85,7 @@ pub struct Engine {
     next: Option<Option<Box<LoadedModel>>>,
     /// Previous model waiting for another thread to free.
     old: Option<Box<LoadedModel>>,
-    voices: [Voice; VOICES],
+    voices: Box<[Voice]>,
     /// Counts the changes to what a voice's modes are made with.
     stamp: u32,
     /// The Type of the last note struck (used for preamp/speaker voicing so changing Type leaves sounding notes alone).
@@ -110,6 +111,8 @@ fn pickup(s: &Settings) -> Pickup {
 impl Engine {
     /// The most notes that can end in one run.
     pub const VOICES: usize = VOICES;
+    /// Fixed memory [`Engine::new`] allocates, including the engine itself and its voice pool.
+    pub const BYTES: usize = core::mem::size_of::<Self>() + VOICES * core::mem::size_of::<Voice>();
 
     pub fn new(rate: f32, settings: Settings) -> Engine {
         Engine {
@@ -119,7 +122,7 @@ impl Engine {
             installed: None,
             next: None,
             old: None,
-            voices: [Voice::FREE; VOICES],
+            voices: vec![Voice::FREE; VOICES].into_boxed_slice(),
             stamp: 0,
             active_kind: settings.kind,
             pickup: pickup(&settings),
@@ -134,7 +137,7 @@ impl Engine {
 
     /// Ends every note at once and puts the pedals up. The settings and the model stay.
     pub fn reset(&mut self) {
-        self.voices = [Voice::FREE; VOICES];
+        self.voices.fill(Voice::FREE);
         self.lift = 0.0;
         self.sostenuto = false;
         self.pitch_bend = 0.0;

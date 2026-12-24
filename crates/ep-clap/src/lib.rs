@@ -234,7 +234,7 @@ impl Plugin for Ep {
         Ok(())
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        Some(Memory { shared_bytes: 0, context_bytes: std::mem::size_of::<Engine>() as u64, asset_bytes: self.shared.sample_bytes() })
+        Some(Memory { shared_bytes: 0, context_bytes: Engine::BYTES as u64, asset_bytes: self.shared.sample_bytes() })
     }
     fn assets(&self, out: &mut Vec<Asset>) {
         if let Some(Item { id, sha256 }) = self.shared.item() {
