@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The chosen model: the host's item picker (`oscairn.item-choice/draft-1`), the installed items a saved state is
-//! matched with (`oscairn.assets/draft-5`), and the way from the main thread to the audio thread.
+//! matched with (`oscairn.assets/draft-5`), and lock-free, allocation-free handoff from the main thread to the audio
+//! thread and back.
 //!
 //! The SDK has no hook for `oscairn.item-choice` or the host's item list, so each plugin instance it creates is given
 //! to the host as a copy of its `clap_plugin` with two functions replaced. The SDK finds an instance by `plugin_data`,
 //! which the copy keeps, so every other call reaches it unchanged.
 
-use crate::item;
+use crate::item::{self, AssetDep, SampleResolver};
 use crate::TYPE_PARAM;
-use oscairn_ep_core::Model;
+use oscairn_ep_core::LoadedModel;
 use oscairn_plugin::clap_sys::ext::log::{clap_host_log, CLAP_EXT_LOG, CLAP_LOG_WARNING};
 use oscairn_plugin::clap_sys::ext::params::{clap_plugin_params, CLAP_EXT_PARAMS};
 use oscairn_plugin::clap_sys::ext::state::{clap_host_state, CLAP_EXT_STATE};
 use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::clap_plugin;
 use oscairn_plugin::sys;
+use oscairn_sample_io::Found;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
-use std::ptr::null;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, Ordering::*};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The `item-picker`'s id in the layout: part of the saved state, permanent.
@@ -37,18 +39,28 @@ pub struct Item {
 #[derive(Default)]
 struct Choice {
     item: Option<Item>,
-    model: Option<Model>,
+    model: Option<LoadedModel>,
+    deps: Vec<AssetDep>,
+}
+
+/// Sentinel pointer meaning "revert to built-in model" (distinct from null = "no pending change").
+static REVERT_SENTINEL: u8 = 0;
+
+fn revert_ptr() -> *mut LoadedModel {
+    std::ptr::from_ref(&REVERT_SENTINEL).cast_mut().cast()
 }
 
 /// What an instance's two threads and its `clap_plugin` share.
 pub struct Shared {
     host: *const clap_host,
     choice: Mutex<Choice>,
-    /// The audio thread has not taken the choice yet.
-    fresh: AtomicBool,
+    /// Next model for the audio thread to take: null = none, `revert_ptr()` = built-in, else `Box<LoadedModel>`.
+    next: AtomicPtr<LoadedModel>,
+    /// Replaced model returned by the audio thread for the main thread to drop.
+    old: AtomicPtr<LoadedModel>,
 }
 
-// SAFETY: `host` is only used by the methods marked main-thread; the rest is a mutex and an atomic.
+// SAFETY: `host` is only used by the methods marked main-thread; the rest is a mutex and atomics owning heap boxes.
 unsafe impl Send for Shared {}
 // SAFETY: as Send.
 unsafe impl Sync for Shared {}
@@ -56,6 +68,13 @@ unsafe impl Sync for Shared {}
 thread_local! {
     /// The instance being initialized on this thread, for `Plugin::new`, which the SDK calls without it.
     static STARTING: Cell<*const Arc<Shared>> = const { Cell::new(null()) };
+}
+
+fn free_model(p: *mut LoadedModel) {
+    if !p.is_null() && p != revert_ptr() {
+        // SAFETY: created via `Box::into_raw` and uniquely taken by atomic swap.
+        drop(unsafe { Box::from_raw(p) });
+    }
 }
 
 impl Shared {
@@ -67,33 +86,60 @@ impl Shared {
     }
 
     fn new(host: *const clap_host) -> Shared {
-        Shared { host, choice: Mutex::default(), fresh: AtomicBool::new(false) }
+        Shared { host, choice: Mutex::default(), next: AtomicPtr::new(null_mut()), old: AtomicPtr::new(null_mut()) }
     }
 
     fn put(&self, choice: Choice) {
-        let mut at = self.choice.lock().unwrap_or_else(PoisonError::into_inner);
-        *at = choice;
-        self.fresh.store(true, Relaxed);
+        let next = match choice.model.clone() {
+            Some(m) => Box::into_raw(Box::new(m)),
+            None => revert_ptr(),
+        };
+        *self.choice.lock().unwrap_or_else(PoisonError::into_inner) = choice;
+        free_model(self.next.swap(next, AcqRel));
+        self.collect();
     }
 
-    /// [audio-thread] The new model, once, after the choice changed. Never waits: while the main thread is storing one,
-    /// it comes at the next call. The lock is held for a copy, never while a file is read.
-    pub fn take(&self) -> Option<Option<Model>> {
-        if !self.fresh.load(Relaxed) {
+    /// [audio-thread] Takes the next pending model without locking, allocating, or freeing.
+    pub fn take(&self) -> Option<Option<Box<LoadedModel>>> {
+        if !self.old.load(Acquire).is_null() {
             return None;
         }
-        let choice = self.choice.try_lock().ok()?;
-        self.fresh.store(false, Relaxed);
-        Some(choice.model)
+        let p = self.next.swap(null_mut(), AcqRel);
+        if p.is_null() {
+            return None;
+        }
+        if p == revert_ptr() {
+            return Some(None);
+        }
+        // SAFETY: created via `Box::into_raw` in `put` and uniquely taken by atomic swap.
+        Some(Some(unsafe { Box::from_raw(p) }))
+    }
+
+    /// [audio-thread] Hands back a replaced model for the main thread to drop.
+    pub fn give_back(&self, model: Box<LoadedModel>) {
+        self.old.store(Box::into_raw(model), Release);
+    }
+
+    /// [main-thread] Frees any model returned by the audio thread.
+    pub fn collect(&self) {
+        free_model(self.old.swap(null_mut(), AcqRel));
     }
 
     /// [main-thread] The chosen model, for an engine that starts.
-    pub fn model(&self) -> Option<Model> {
-        self.choice.lock().unwrap_or_else(PoisonError::into_inner).model
+    pub fn model(&self) -> Option<Box<LoadedModel>> {
+        self.choice.lock().unwrap_or_else(PoisonError::into_inner).model.clone().map(Box::new)
     }
 
     pub fn item(&self) -> Option<Item> {
         self.choice.lock().unwrap_or_else(PoisonError::into_inner).item.clone()
+    }
+
+    pub fn deps(&self) -> Vec<AssetDep> {
+        self.choice.lock().unwrap_or_else(PoisonError::into_inner).deps.clone()
+    }
+
+    pub fn sample_bytes(&self) -> u64 {
+        self.choice.lock().unwrap_or_else(PoisonError::into_inner).model.as_ref().map_or(0, LoadedModel::sample_bytes)
     }
 
     /// [main-thread] The choice of a saved state: the installed item RFC 0052 matches it with.
@@ -104,13 +150,13 @@ impl Shared {
         let ranks: [&dyn Fn(&Item) -> bool; 3] = [&|i| *i == wanted, &|i| i.sha256 == wanted.sha256, &|i| i.id == wanted.id];
         for rank in ranks {
             for (item, path) in installed.iter().filter(|(i, _)| rank(i)) {
-                match item::read(Path::new(path), &item.id) {
-                    Ok(model) => return self.put(Choice { item: Some(item.clone()), model: Some(model) }),
+                match item::load(Path::new(path), &item.id, self) {
+                    Ok((model, deps)) => return self.put(Choice { item: Some(item.clone()), model: Some(model), deps }),
                     Err(e) => self.warn(&e),
                 }
             }
         }
-        self.put(Choice { item: Some(wanted), model: None });
+        self.put(Choice { item: Some(wanted), model: None, deps: Vec::new() });
     }
 
     /// [main-thread] The installed items this build can read, with their paths; none on a host that does not list them.
@@ -146,6 +192,62 @@ impl Shared {
                 log(self.host, CLAP_LOG_WARNING, message.as_ptr());
             }
         }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        free_model(self.next.swap(null_mut(), AcqRel));
+        self.collect();
+    }
+}
+
+impl SampleResolver for Shared {
+    fn resolve_waveform(&self, hex_id: &str) -> Option<PathBuf> {
+        // SAFETY: host's `oscairn.assets` table on the main thread.
+        let assets = unsafe {
+            self.extension::<sys::oscairn_host_assets>(sys::ids::OSCAIRN_EXT_ASSETS)
+                .or_else(|| self.extension::<sys::oscairn_host_assets>(sys::ids::OSCAIRN_EXT_ASSETS_DRAFT_4))
+        }?;
+        let resolve = assets.resolve?;
+        let mut reference = sys::oscairn_asset_ref::default();
+        // SAFETY: fixed-size buffers inside `reference`.
+        unsafe {
+            write(reference.path.as_mut_ptr(), reference.path.len(), &format!("waveform:{hex_id}"));
+            write(reference.sha256.as_mut_ptr(), reference.sha256.len(), hex_id);
+        }
+        let mut path = [0 as c_char; 4096];
+        let mut message = [0 as c_char; 256];
+        // SAFETY: host's `resolve` on the main thread with valid buffers.
+        let ok = unsafe { resolve(self.host, &mut reference, path.as_mut_ptr(), path.len() as u32, message.as_mut_ptr(), message.len() as u32) };
+        ok.then(|| text(&path).map(PathBuf::from)).flatten()
+    }
+
+    fn resolve_sample(&self, hex_id: &str, raw_id: &[u8; 32]) -> Result<Option<Found>, String> {
+        // SAFETY: host's `oscairn.assets` table on the main thread.
+        let Some(assets) = (unsafe {
+            self.extension::<sys::oscairn_host_assets>(sys::ids::OSCAIRN_EXT_ASSETS)
+                .or_else(|| self.extension::<sys::oscairn_host_assets>(sys::ids::OSCAIRN_EXT_ASSETS_DRAFT_4))
+        }) else {
+            return Ok(None);
+        };
+        let Some(resolve_sample) = assets.resolve_sample else { return Ok(None) };
+        let mut reference = sys::oscairn_asset_ref::default();
+        // SAFETY: fixed-size buffers inside `reference`.
+        unsafe {
+            write(reference.path.as_mut_ptr(), reference.path.len(), &format!("sample:{hex_id}"));
+            write(reference.sha256.as_mut_ptr(), reference.sha256.len(), hex_id);
+        }
+        let mut path = [0 as c_char; 4096];
+        let mut message = [0 as c_char; 256];
+        let mut at = sys::oscairn_sample_location::default();
+        // SAFETY: host's `resolve_sample` on the main thread with valid buffers.
+        let ok = unsafe { resolve_sample(self.host, &reference, path.as_mut_ptr(), path.len() as u32, &mut at, message.as_mut_ptr(), message.len() as u32) };
+        if !ok {
+            return Ok(None);
+        }
+        let path = text(&path).ok_or("the host gave no sample path")?;
+        Found::at(Path::new(&path), at.offset, raw_id, at.length, at.preload).map(Some)
     }
 }
 
@@ -260,17 +362,17 @@ fn choose(g: &Given, item: Option<&sys::oscairn_item>) -> Result<Choice, String>
     let (Some(id), Some(sha256), Some(path)) = (text(&item.id), text(&item.sha256), text(&item.path)) else {
         return Err("the item's id, hash or path is not text".into());
     };
-    let model = item::read(Path::new(&path), &id)?;
+    let (loaded, deps) = item::load(Path::new(&path), &id, g.shared.as_ref())?;
     let mut now = 0.0;
     // SAFETY: the SDK's plugin, its parameter table and its own function, on the main thread.
     let known = unsafe {
         let params = (*g.inner).get_extension.map_or(null(), |f| f(g.inner, CLAP_EXT_PARAMS.as_ptr())).cast::<clap_plugin_params>();
         params.as_ref().and_then(|p| p.get_value).is_some_and(|f| f(g.inner, TYPE_PARAM, &mut now))
     };
-    if !known || model.kind as u32 != now as u32 {
-        return Err(format!("this model is for the Type {:?}", model.kind));
+    if !known || loaded.model.kind as u32 != now as u32 {
+        return Err(format!("this model is for the Type {:?}", loaded.model.kind));
     }
-    Ok(Choice { item: Some(Item { id, sha256 }), model: Some(model) })
+    Ok(Choice { item: Some(Item { id, sha256 }), model: Some(loaded), deps })
 }
 
 unsafe extern "C" fn get_item(p: *const clap_plugin, picker: *const c_char, id: *mut c_char, sha256: *mut c_char) -> bool {

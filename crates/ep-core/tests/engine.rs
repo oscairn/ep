@@ -605,3 +605,73 @@ fn voice_limit_caps_polyphony_and_reports_active_notes() {
     rig.play(0.02);
     assert_eq!(rig.engine.sounding(), 9);
 }
+
+#[test]
+fn sampled_and_hybrid_ep_models_play_through_preamp_pitch_bend_and_pedals() {
+    use oscairn_ep_core::{LoadedModel, Model, SampleBank, SampleRegion, SourceKind};
+    use oscairn_sample_playback::SampleView;
+    use std::f64::consts::TAU;
+
+    let make_view = |hz: f64, amp: f64| -> SampleView {
+        let pcm: Vec<i16> = (0..48_000)
+            .map(|i| {
+                let t = i as f64 / f64::from(RATE);
+                (amp * (-t * 1.2).exp() * (TAU * hz * t).sin() * 28_000.0) as i16
+            })
+            .collect();
+        SampleView::whole(&pcm, 1, RATE).unwrap()
+    };
+    let region = |vel_lo, vel_hi, sample| SampleRegion {
+        key_lo: 21,
+        key_hi: 108,
+        vel_lo,
+        vel_hi,
+        root: 69,
+        transpose: 0,
+        tune_cents: 0.0,
+        gain: 1.0,
+        start: 0,
+        end: 0,
+        loop_start: 0,
+        loop_end: 0,
+        looped: false,
+        sample,
+    };
+    let bank = SampleBank { samples: vec![make_view(440.0, 0.3), make_view(440.0, 0.9)], regions: vec![region(1, 63, 0), region(64, 127, 1)], level: 0.8 };
+
+    for source in [SourceKind::Sampled, SourceKind::Hybrid] {
+        let mut rig = Rig::new(of(Kind::Tine));
+        rig.engine.set_loaded_model(Some(Box::new(LoadedModel { model: Model::built_in(Kind::Tine), source, samples: Some(bank.clone()) })));
+
+        // Multi-velocity response.
+        rig.on(69, 0.3);
+        let soft = rms(&rig.play(0.15));
+        rig.engine.reset();
+        rig.on(69, 0.95);
+        let loud = rms(&rig.play(0.15));
+        assert!(soft > 0.01 && loud > soft * 1.5, "{source:?}: soft={soft} loud={loud}");
+
+        // Pitch bend +2 semitones moves 440 Hz (A4) up to B4 (~493.88 Hz).
+        rig.engine.pitch_bend(1.0);
+        let bent = rig.play(0.35);
+        let tail = &bent[4800..];
+        let hz_a4 = 440.0;
+        let hz_b4 = 440.0 * 2f64.powf(2.0 / 12.0);
+        assert!(partial(tail, hz_b4) > 5.0 * partial(tail, hz_a4), "{source:?}: pitch bend failed");
+
+        // Sustain pedal holds note on key-off; releasing pedal damps it.
+        rig.engine.pitch_bend(0.0);
+        rig.engine.pedal(1.0);
+        rig.engine.note_off(Note { id: -1, ..note(69) }, 0.0);
+        let held = rig.play(0.3);
+        assert!(rms(&held[9600..]) > 0.01, "{source:?}: sustain pedal did not hold");
+        rig.engine.pedal(0.0);
+        let damped = rig.play(0.8);
+        assert!(rms(&damped[damped.len() - 4800..]) < 0.005, "{source:?}: releasing pedal did not damp");
+
+        // Swapping back to modeled retires the loaded model cleanly.
+        rig.engine.set_loaded_model(None);
+        rig.play(0.02);
+        assert!(rig.engine.retired().is_some(), "{source:?}: expected retired model");
+    }
+}

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 libm = "0.2"
+oscairn-sample-playback.workspace = true
 
 [lints]
 workspace = true

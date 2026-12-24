@@ -40,6 +40,9 @@ dependencies = [
  "oscairn-ep-core",
  "oscairn-layout",
  "oscairn-plugin",
+ "oscairn-sample-io",
+ "oscairn-sample-playback",
+ "samplepack",
  "serde",
  "serde_json",
 ]
@@ -49,6 +52,7 @@ name = "oscairn-ep-core"
 version = "0.2.0"
 dependencies = [
  "libm",
+ "oscairn-sample-playback",
 ]
 
 [[package]]
@@ -63,6 +67,31 @@ source = "git+https://github.com/oscairn/oscairn?rev=f04b9455f49206656079f952cb5
 dependencies = [
  "clap-sys",
  "oscairn-clap-sys",
+]
+
+[[package]]
+name = "oscairn-sample-io"
+version = "0.1.0"
+source = "git+https://github.com/oscairn/sampler?rev=548cc41d525bbe0143b8d63dc7aa4f93712b9f11#548cc41d525bbe0143b8d63dc7aa4f93712b9f11"
+dependencies = [
+ "oscairn-sample-voice",
+ "samplepack",
+]
+
+[[package]]
+name = "oscairn-sample-playback"
+version = "0.1.0"
+source = "git+https://github.com/oscairn/sampler?rev=548cc41d525bbe0143b8d63dc7aa4f93712b9f11#548cc41d525bbe0143b8d63dc7aa4f93712b9f11"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "oscairn-sample-voice"
+version = "0.1.0"
+source = "git+https://github.com/oscairn/sampler?rev=548cc41d525bbe0143b8d63dc7aa4f93712b9f11#548cc41d525bbe0143b8d63dc7aa4f93712b9f11"
+dependencies = [
+ "oscairn-sample-playback",
 ]
 
 [[package]]
@@ -82,6 +111,11 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "samplepack"
+version = "0.1.0"
+source = "git+https://github.com/oscairn/sampler?rev=548cc41d525bbe0143b8d63dc7aa4f93712b9f11#548cc41d525bbe0143b8d63dc7aa4f93712b9f11"
 
 [[package]]
 name = "serde"

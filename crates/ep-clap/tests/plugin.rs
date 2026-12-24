@@ -509,7 +509,8 @@ fn a_refused_item_changes_nothing() {
     for (field, value, why) in [
         ("version", json!(2), "version 2"),
         ("format", json!("org.oscairn.organ.voicing"), "not an electric piano"),
-        ("source", json!("sampled"), "newer version"),
+        ("source", json!("sampled"), "must have \"notes\""),
+        ("source", json!("hybrid"), "must have \"notes\""),
         ("source", json!("other"), "modeled"),
         ("modes", json!([]), "0 entries"),
         ("modes", json!([{ "ratio": 2, "level": 1, "decay": 1 }]), "the note itself"),
@@ -759,4 +760,136 @@ fn generate_0_1_0_states() {
         let bytes = h.save().unwrap();
         std::fs::write(out.join(name), bytes).unwrap();
     }
+}
+
+/// Encodes mono 48 kHz 16-bit PCM into verbatim 256-sample FLAC blocks for synthetic `.osp` test fixtures.
+fn encode_verbatim_flac(pcm: &[i16]) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::new();
+    let mut table = vec![0u32];
+    for (idx, chunk) in pcm.chunks(256).enumerate() {
+        let mut frame = vec![0xFF, 0xF8, (8 << 4) | 10, 4 << 1];
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx as u32, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        frame.push(0x02);
+        for &s in chunk {
+            frame.extend_from_slice(&s.to_be_bytes());
+        }
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+fn write_synthetic_pack(path: &Path, samples: &[Vec<i16>]) -> Vec<[u8; 32]> {
+    use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+    let mut file = vec![0u8; PAGE];
+    pack::write_pack_header(&mut file).unwrap();
+    let mut vs = VerifyScratch::new();
+    let mut entries = Vec::new();
+    let mut ids = Vec::new();
+    for pcm in samples {
+        let (frame_data, table) = encode_verbatim_flac(pcm);
+        let p = RecordParams {
+            channels: 1,
+            rate: 48_000,
+            block_size: 256,
+            frames: pcm.len() as u32,
+            window: 0,
+            credit: "synthetic test",
+            frame_data: &frame_data,
+            table: &table,
+        };
+        let len = pack::record_len(&p).unwrap();
+        let offset = file.len() as u64;
+        let mut rec = vec![0u8; len];
+        let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+        file.extend_from_slice(&rec);
+        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+        ids.push(info.id);
+    }
+    let tlen = pack::trailer_len(entries.len()).unwrap();
+    let toff = file.len() as u64;
+    let mut trailer = vec![0u8; tlen];
+    pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+    file.extend_from_slice(&trailer);
+    std::fs::write(path, &file).unwrap();
+    ids
+}
+
+fn write_synthetic_waveform(path: &Path, ids: &[[u8; 32]]) -> [u8; 32] {
+    use samplepack::waveform::{self, KeyBank, Waveform};
+    let banks = [
+        KeyBank { key_lo: 21, key_hi: 108, vel_lo: 1, vel_hi: 63, root: 69, sample: 0, ..Default::default() },
+        KeyBank { key_lo: 21, key_hi: 108, vel_lo: 64, vel_hi: 127, root: 69, sample: 1, ..Default::default() },
+    ];
+    let len = waveform::file_len(&banks, ids).unwrap();
+    let mut buf = vec![0u8; len];
+    waveform::build(&banks, ids, &mut buf).unwrap();
+    let wf_id = Waveform::parse(&buf).unwrap().id();
+    std::fs::write(path, &buf).unwrap();
+    wf_id
+}
+
+#[test]
+fn sampled_and_hybrid_models_load_play_report_assets_and_never_allocate_on_audio_thread() {
+    let dir = std::env::temp_dir().join(format!("oscairn-ep-sampled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sine = |hz: f64, amp: f64| -> Vec<i16> {
+        (0..4096)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                (amp * (-t * 2.0).exp() * (std::f64::consts::TAU * hz * t).sin() * 28_000.0) as i16
+            })
+            .collect()
+    };
+    let ids = write_synthetic_pack(&dir.join("ep.osp"), &[sine(440.0, 0.3), sine(440.0, 0.85)]);
+    let wf_id = write_synthetic_waveform(&dir.join("notes.owf"), &ids);
+    let wf_hex: String = wf_id.iter().map(|b| format!("{b:02x}")).collect();
+
+    for source in ["sampled", "hybrid"] {
+        let model_id = format!("com.example.ep.{source}");
+        let doc_path = dir.join(format!("{source}.json"));
+        let doc = json!({
+            "format": item::TYPE,
+            "version": 1,
+            "info": { "id": model_id, "name": source, "fits": { "type": 0 } },
+            "source": source,
+            "notes": { "waveform": "notes.owf", "level": 0.9 }
+        });
+        std::fs::write(&doc_path, doc.to_string()).unwrap();
+        let it = Item { id: model_id.clone(), sha256: "d".repeat(64), path: doc_path };
+
+        let h = Hosted::new(vec![]);
+        h.choose(Some(&it)).unwrap();
+
+        // Asset dependencies include the model item, the waveform, and both samples.
+        let deps = h.assets();
+        assert!(deps.iter().any(|(p, _, _)| p == &format!("{}:{model_id}", item::TYPE)));
+        assert!(deps.iter().any(|(p, _, _)| p == &format!("waveform:{wf_hex}")));
+        assert_eq!(deps.iter().filter(|(p, _, _)| p.starts_with("sample:")).count(), 2);
+
+        // Memory reports non-zero asset_bytes for loaded PCM.
+        let mem_ext = h.table::<sys::oscairn_plugin_memory>(sys::ids::OSCAIRN_EXT_MEMORY);
+        // SAFETY: live plugin and valid memory struct.
+        let mem = unsafe {
+            let mut info = sys::oscairn_memory_t::default();
+            assert!(mem_ext.estimate.unwrap()(h.plugin, 48_000.0, 128, &mut info));
+            info
+        };
+        assert!(mem.asset_bytes > 0, "{source}: expected asset_bytes > 0");
+
+        // Sound renders finite, non-silent audio.
+        let audio = h.sound(|| ());
+        assert!(audio.iter().all(|x| x.is_finite()) && loud(&audio), "{source}: expected audible output");
+
+        // Switching back to built-in works cleanly.
+        h.choose(None).unwrap();
+        assert_eq!(h.chosen(), None);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

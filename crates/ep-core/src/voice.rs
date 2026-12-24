@@ -6,6 +6,7 @@
 //! meets the part as it is then moving. The pickup is read at twice the sample rate.
 
 use crate::model::{Kind, Model, MODES};
+use crate::sampled::{SampleBank, SamplePlay, SourceKind};
 use crate::{Note, CHUNK};
 use core::f32::consts::{LN_10, PI};
 use libm::{cosf, expf, fabsf, powf, sinf};
@@ -90,6 +91,10 @@ pub struct Voice {
     scale: f32,
     fade: f32,
     fade_step: f32,
+    /// Whether the physical mode resonator runs (`true` for modeled and hybrid, `false` for sampled).
+    use_modeled: bool,
+    /// Sample playback state for `"hybrid"` and `"sampled"` models.
+    pub(crate) sample: SamplePlay,
 }
 
 impl Voice {
@@ -127,66 +132,86 @@ impl Voice {
         scale: 0.0,
         fade: 1.0,
         fade_step: 0.0,
+        use_modeled: true,
+        sample: SamplePlay::INACTIVE,
     };
 
     /// A new note, still at rest: `strike` sets it moving.
-    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, s: Strike, pitch_semitones: f32, rate: f32) {
-        *self = Voice { note, stamp, state: State::Sounding, held: true, ..Voice::FREE };
-        let hz = frequency(note.key);
-        // The decay time falls evenly in octaves from the lowest key to the highest.
-        let place = ((f32::from(note.key) - 21.0) / 87.0).clamp(0.0, 1.0);
-        let decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
-        for (i, m) in model.modes.iter().enumerate() {
-            let mhz = hz * m.ratio;
-            if m.level == 0.0 || mhz > 0.45 * rate {
-                continue;
-            }
-            let (g, l) = (i / LANES, i % LANES);
-            self.groups = g + 1;
-            self.mode_hz[g][l] = mhz;
-            self.mode_keep[g][l] = expf(-3.0 * LN_10 / (decay * m.decay * rate));
-            self.gain[g][l] = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
-        }
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, source: SourceKind, bank: Option<&SampleBank>, s: Strike, pitch_semitones: f32, rate: f32) {
+        *self = Voice { note, stamp, state: State::Sounding, held: true, use_modeled: source != SourceKind::Sampled, ..Voice::FREE };
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
-        self.update_modes(pitch_semitones, rate);
-        // Low notes swing wider, so they bark sooner while treble stays crystalline.
-        let (slope, lo, hi) = match model.kind {
-            Kind::Tine => (0.62, 0.30, 2.1),
-            Kind::Reed => (0.55, 0.35, 2.0),
-            Kind::Clavinet => (0.30, 0.40, 1.8),
-        };
-        self.reach = model.reach * powf(261.63 / hz, slope).clamp(lo, hi);
-        self.offset = model.offset;
-        if model.corner > 0.0 {
-            self.leak = expf(-PI * model.corner / rate);
-            self.scale = 1.0;
-        } else {
-            // The change of flux grows with frequency; the coil and preamp of a real one level it, as this does.
-            self.scale = rate / (PI * hz);
+        self.pitch = pitch_semitones;
+        if self.use_modeled {
+            let hz = frequency(note.key);
+            // The decay time falls evenly in octaves from the lowest key to the highest.
+            let place = ((f32::from(note.key) - 21.0) / 87.0).clamp(0.0, 1.0);
+            let decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
+            for (i, m) in model.modes.iter().enumerate() {
+                let mhz = hz * m.ratio;
+                if m.level == 0.0 || mhz > 0.45 * rate {
+                    continue;
+                }
+                let (g, l) = (i / LANES, i % LANES);
+                self.groups = g + 1;
+                self.mode_hz[g][l] = mhz;
+                self.mode_keep[g][l] = expf(-3.0 * LN_10 / (decay * m.decay * rate));
+                self.gain[g][l] = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
+            }
+            self.update_modes(pitch_semitones, rate);
+            // Low notes swing wider, so they bark sooner while treble stays crystalline.
+            let (slope, lo, hi) = match model.kind {
+                Kind::Tine => (0.62, 0.30, 2.1),
+                Kind::Reed => (0.55, 0.35, 2.0),
+                Kind::Clavinet => (0.30, 0.40, 1.8),
+            };
+            self.reach = model.reach * powf(261.63 / hz, slope).clamp(lo, hi);
+            self.offset = model.offset;
+            if model.corner > 0.0 {
+                self.leak = expf(-PI * model.corner / rate);
+                self.scale = 1.0;
+            } else {
+                // The change of flux grows with frequency; the coil and preamp of a real one level it, as this does.
+                self.scale = rate / (PI * hz);
+            }
+            self.scale *= model.level;
         }
-        self.scale *= model.level;
+        if source != SourceKind::Modeled {
+            if let Some(bank) = bank {
+                self.sample.trigger(note.key, s.velocity, s.decay, bank, rate);
+                self.swing = self.swing.max(self.sample.level());
+            }
+        }
     }
 
     /// The hammer hits, whether the part rests or moves.
-    pub fn strike(&mut self, model: &Model, s: Strike, rate: f32) {
-        let hz = frequency(self.note.key);
-        // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
-        // than 0.7 of a period, where the push would begin to cancel the note itself.
-        let vel_exp = if model.kind == Kind::Tine { -0.62 } else { -0.38 };
-        let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), vel_exp);
-        let contact = (model.contact * 1e-3 * soft * powf(261.63 / hz, 0.75)).min(0.7 / hz);
-        let n = ((contact * rate) as usize).max(2);
-        let step = PI / n as f32;
-        // The first mode's answer to a half sine of n samples and area 1, so the level does not follow the contact time.
-        let x = PI * hz * n as f32 / rate;
-        let near = 1.0 - (2.0 * x / PI) * (2.0 * x / PI);
-        let answer = if fabsf(near) < 1e-2 { PI / 4.0 } else { cosf(x) / near };
-        let peak = s.velocity * step / 2.0 / answer;
-        // The two samples before the first: the recurrence y = step * y1 - y2 then gives sin((i + 0.5) * step).
-        self.push = [peak * sinf(-0.5 * step), peak * sinf(-1.5 * step)];
-        self.push_step = 2.0 * cosf(step);
-        self.push_left = n;
-        self.swing = self.swing.max(s.velocity * self.reach);
+    pub fn strike(&mut self, model: &Model, source: SourceKind, bank: Option<&SampleBank>, s: Strike, rate: f32) {
+        if self.use_modeled {
+            let hz = frequency(self.note.key);
+            // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
+            // than 0.7 of a period, where the push would begin to cancel the note itself.
+            let vel_exp = if model.kind == Kind::Tine { -0.62 } else { -0.38 };
+            let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), vel_exp);
+            let contact = (model.contact * 1e-3 * soft * powf(261.63 / hz, 0.75)).min(0.7 / hz);
+            let n = ((contact * rate) as usize).max(2);
+            let step = PI / n as f32;
+            // The first mode's answer to a half sine of n samples and area 1, so the level does not follow the contact time.
+            let x = PI * hz * n as f32 / rate;
+            let near = 1.0 - (2.0 * x / PI) * (2.0 * x / PI);
+            let answer = if fabsf(near) < 1e-2 { PI / 4.0 } else { cosf(x) / near };
+            let peak = s.velocity * step / 2.0 / answer;
+            // The two samples before the first: the recurrence y = step * y1 - y2 then gives sin((i + 0.5) * step).
+            self.push = [peak * sinf(-0.5 * step), peak * sinf(-1.5 * step)];
+            self.push_step = 2.0 * cosf(step);
+            self.push_left = n;
+            self.swing = self.swing.max(s.velocity * self.reach);
+        }
+        if source != SourceKind::Modeled {
+            if let Some(bank) = bank {
+                self.sample.trigger(self.note.key, s.velocity, s.decay, bank, rate);
+                self.swing = self.swing.max(self.sample.level());
+            }
+        }
     }
 
     pub fn fade_out(&mut self, rate: f32) {
@@ -271,27 +296,37 @@ impl Voice {
     }
 
     /// Adds the voice to `bus`, two values a frame. True once it has ended.
-    pub fn render(&mut self, bus: &mut [f32], pickup: Pickup) -> bool {
+    pub fn render(&mut self, bus: &mut [f32], pickup: Pickup, bank: Option<&SampleBank>) -> bool {
         let mut x = [0.0f32; 2 * CHUNK];
         let x = &mut x[..bus.len()];
-        let pushed = self.push_left.min(x.len() / 2);
-        let (first, rest) = x.split_at_mut(2 * pushed);
-        match self.groups {
-            1 => {
-                self.vibrate::<1, true>(first);
-                self.vibrate::<1, false>(rest);
+        if self.use_modeled {
+            let pushed = self.push_left.min(x.len() / 2);
+            let (first, rest) = x.split_at_mut(2 * pushed);
+            match self.groups {
+                1 => {
+                    self.vibrate::<1, true>(first);
+                    self.vibrate::<1, false>(rest);
+                }
+                2 => {
+                    self.vibrate::<2, true>(first);
+                    self.vibrate::<2, false>(rest);
+                }
+                _ => {
+                    self.vibrate::<GROUPS, true>(first);
+                    self.vibrate::<GROUPS, false>(rest);
+                }
             }
-            2 => {
-                self.vibrate::<2, true>(first);
-                self.vibrate::<2, false>(rest);
-            }
-            _ => {
-                self.vibrate::<GROUPS, true>(first);
-                self.vibrate::<GROUPS, false>(rest);
+            self.push_left -= pushed;
+            self.hear(x, pickup);
+        }
+        if self.sample.active {
+            if let Some(bank) = bank {
+                let half_damper = if self.damper == 0.0 { 1.0 } else { expf(-0.5 * self.damp_rate * self.damper) };
+                self.sample.add_2x(x, bank, self.pitch, half_damper);
+            } else {
+                self.sample.active = false;
             }
         }
-        self.push_left -= pushed;
-        self.hear(x, pickup);
         let vol_from = self.volume;
         let vol_to = self.volume_target;
         let frames = (bus.len() / 2) as f32;
@@ -304,7 +339,8 @@ impl Voice {
         self.volume = vol_to;
         self.fade -= self.fade_step * frames;
         self.settle();
-        self.fade <= 0.0 || (self.push_left == 0 && self.swing < SILENT)
+        let modeled_done = !self.use_modeled || (self.push_left == 0 && self.swing < SILENT);
+        self.fade <= 0.0 || (modeled_done && !self.sample.active)
     }
 
     /// The displacement at each frame and half a frame later.
@@ -405,7 +441,7 @@ impl Voice {
         if fabsf(self.heard) < 1e-15 {
             self.heard = 0.0;
         }
-        self.swing = swing * self.reach;
+        self.swing = (swing * self.reach).max(self.sample.level());
     }
 }
 

@@ -7,12 +7,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 mod model;
 mod preamp;
+mod sampled;
 mod voice;
 
+use alloc::boxed::Box;
 pub use model::{Kind, Mode, Model, Thump, MODES};
 use preamp::{Mechanics, Preamp};
+pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
 use voice::{Pickup, State, Strike, Voice};
 
 /// The most notes that sound at once.
@@ -74,7 +79,11 @@ pub struct Engine {
     rate: f32,
     settings: Settings,
     built_in: [Model; 3],
-    installed: Option<Model>,
+    installed: Option<Box<LoadedModel>>,
+    /// Model waiting for sounding sampled voices to fade before swapping.
+    next: Option<Option<Box<LoadedModel>>>,
+    /// Previous model waiting for another thread to free.
+    old: Option<Box<LoadedModel>>,
     voices: [Voice; VOICES],
     /// Counts the changes to what a voice's modes are made with.
     stamp: u32,
@@ -108,6 +117,8 @@ impl Engine {
             settings,
             built_in: Kind::ALL.map(Model::built_in),
             installed: None,
+            next: None,
+            old: None,
             voices: [Voice::FREE; VOICES],
             stamp: 0,
             active_kind: settings.kind,
@@ -142,12 +153,42 @@ impl Engine {
 
     /// The model for its Type; the others, and every one with None, play the built-in. From the next note.
     pub fn set_model(&mut self, model: Option<Model>) {
-        self.installed = model;
+        self.set_loaded_model(model.map(|m| Box::new(LoadedModel::modeled(m))));
+    }
+
+    /// Installs a modeled, hybrid, or sampled model. Any sounding sampled voices fade out before the sample bank
+    /// swaps; the replaced model is returned via [`Engine::retired`] so it can be freed off the audio thread.
+    pub fn set_loaded_model(&mut self, model: Option<Box<LoadedModel>>) {
         self.stamp = self.stamp.wrapping_add(1);
+        if self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
+            for v in self.voices.iter_mut().filter(|v| v.state != State::Free && v.sample.active) {
+                v.fade_out(self.rate);
+            }
+            self.next = Some(model);
+        } else {
+            self.old = core::mem::replace(&mut self.installed, model);
+        }
+    }
+
+    /// True while a model change is waiting for sounding sampled voices to fade out.
+    pub fn is_changing(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// A replaced model no longer referenced by the audio thread, for the main thread to drop.
+    pub fn retired(&mut self) -> Option<Box<LoadedModel>> {
+        self.old.take()
     }
 
     fn model(&self) -> Model {
-        self.installed.filter(|m| m.kind == self.settings.kind).unwrap_or(self.built_in[self.settings.kind as usize])
+        self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).map_or(self.built_in[self.settings.kind as usize], |m| m.model)
+    }
+
+    fn active_source(&self) -> (Model, SourceKind) {
+        match self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind) {
+            Some(m) => (m.model, m.source),
+            None => (self.built_in[self.settings.kind as usize], SourceKind::Modeled),
+        }
     }
 
     /// `ended` is given each note that is over: here the one whose string this strikes again.
@@ -157,7 +198,7 @@ impl Engine {
             self.pickup = pickup(&self.settings);
         }
         self.active_kind = self.settings.kind;
-        let model = self.model();
+        let (model, source) = self.active_source();
         let s = &self.settings;
         let strike = Strike {
             velocity: libm::powf(velocity.clamp(0.0, 1.0), 2.4 * s.velocity),
@@ -177,6 +218,7 @@ impl Engine {
             }
         }
         if let Some(i) = again {
+            let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
             let v = &mut self.voices[i];
             ended(v.note);
             v.note = note;
@@ -184,19 +226,21 @@ impl Engine {
             v.note_tuning = 0.0;
             v.volume_target = 1.0;
             v.set_damper(0.0);
-            v.strike(&model, strike, self.rate);
+            v.strike(&model, source, bank, strike, self.rate);
             return;
         }
         self.limit(self.effective_polyphony() - 1);
         // With 16 to fade there is a free voice unless a burst of notes comes within 4 ms: then the quietest is cut.
         let i = self.voices.iter().position(|v| v.state == State::Free).or_else(|| self.quietest(|v| v.state == State::Fading));
-        let Some(v) = i.map(|i| &mut self.voices[i]) else { return };
-        if v.state != State::Free {
-            ended(v.note);
+        let Some(i) = i else { return };
+        if self.voices[i].state != State::Free {
+            ended(self.voices[i].note);
         }
         let pitch_semitones = self.pitch_bend * self.settings.pitch_bend_range;
-        v.start(note, self.stamp, &model, strike, pitch_semitones, self.rate);
-        v.strike(&model, strike, self.rate);
+        let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
+        let v = &mut self.voices[i];
+        v.start(note, self.stamp, &model, source, bank, strike, pitch_semitones, self.rate);
+        v.strike(&model, source, bank, strike, self.rate);
     }
 
     fn effective_polyphony(&self) -> usize {
@@ -344,6 +388,7 @@ impl Engine {
             let bus = &mut bus[..2 * n];
             let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
             let smooth = (n as f32 / (0.005 * self.rate)).min(1.0);
+            let bank = self.installed.as_deref().and_then(|m| m.samples.as_ref());
             for v in self.voices.iter_mut().filter(|v| v.state != State::Free) {
                 let target = if v.held || v.sostenuto { 0.0 } else { up };
                 let next = v.damper() + (target - v.damper()) * smooth;
@@ -351,9 +396,14 @@ impl Engine {
                 let pitch_target = bend_semitones + v.note_tuning;
                 let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
                 v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
-                if v.render(bus, self.pickup) {
+                if v.render(bus, self.pickup, bank) {
                     v.state = State::Free;
                     ended(v.note);
+                }
+            }
+            if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
+                if let Some(next_model) = self.next.take() {
+                    self.old = core::mem::replace(&mut self.installed, next_model);
                 }
             }
             let mut noise = [0.0f32; CHUNK];
