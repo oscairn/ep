@@ -12,6 +12,8 @@ const SIDE: usize = 11;
 const HISTORY: usize = 2 * SIDE;
 /// Under this (-140 dB) the filters are emptied.
 const SILENT: f32 = 1e-7;
+/// The output's ceiling, -1 dBFS: the limiter holds the peaks here, and the soft knee above it never reaches 1.
+const CEILING: f32 = 0.891;
 
 pub struct Preamp {
     rate: f32,
@@ -30,6 +32,10 @@ pub struct Preamp {
     v_lp: f32,
     v_mid_lo: f32,
     v_mid_hi: f32,
+    /// The limiter: the peak it holds (never under the ceiling), the samples left to hold it, and the gain it applies.
+    peak: f32,
+    hold: u32,
+    duck: f32,
     /// The filters are empty.
     pub rested: bool,
 }
@@ -40,6 +46,16 @@ fn warm(x: f32) -> f32 {
     const REST: f32 = BIAS * (27.0 + BIAS * BIAS) / (27.0 + 9.0 * BIAS * BIAS);
     let z = (x + BIAS).clamp(-3.0, 3.0);
     z * (27.0 + z * z) / (27.0 + 9.0 * z * z) - REST
+}
+
+/// What gets past the limiter before it has caught up, bent smoothly from the ceiling toward 1, which it never reaches.
+fn bound(x: f32) -> f32 {
+    let size = fabsf(x);
+    if size <= CEILING {
+        return x;
+    }
+    let (room, z) = (1.0 - CEILING, (size - CEILING) / (1.0 - CEILING));
+    libm::copysignf(CEILING + room * z / (1.0 + z), x)
 }
 
 /// The part of the way a one-pole low-pass goes each sample.
@@ -77,6 +93,9 @@ impl Preamp {
             v_lp: 0.0,
             v_mid_lo: 0.0,
             v_mid_hi: 0.0,
+            peak: CEILING,
+            hold: 0,
+            duck: 1.0,
             rested: true,
         }
     }
@@ -112,6 +131,9 @@ impl Preamp {
         let (low, high, dc) = (follow(180.0, self.rate), follow(2200.0, self.rate), follow(8.0, self.rate));
         let (tine_lp, tine_body) = (follow(3400.0, self.rate), follow(280.0, self.rate));
         let (reed_hp, reed_lp, reed_mlo, reed_mhi) = (follow(95.0, self.rate), follow(3200.0, self.rate), follow(520.0, self.rate), follow(1400.0, self.rate));
+        // The limiter catches a peak in a tenth of a millisecond, holds it 40 ms, longer than a period of the lowest key (A0), and
+        // lets go with a time constant of 300 ms, so a held chord is turned down rather than bent.
+        let (attack, hold, release) = (follow(1600.0, self.rate), (0.04 * self.rate) as u32, expf(-1.0 / (0.3 * self.rate)));
         let mut peak = 0.0f32;
         for i in 0..n {
             let at = (i + 1) as f32 * step;
@@ -139,8 +161,20 @@ impl Preamp {
             self.low += low * (x - self.low);
             self.high += high * (x - self.high);
             let y = x + mix(from[1], self.now[1]) * self.low + mix(from[2], self.now[2]) * (x - self.high);
-            left[i] = y * mix(sides[0], self.sides[0]);
-            right[i] = y * mix(sides[1], self.sides[1]);
+            let (l, r) = (y * mix(sides[0], self.sides[0]), y * mix(sides[1], self.sides[1]));
+            let over = fabsf(l).max(fabsf(r));
+            if over >= self.peak {
+                (self.peak, self.hold) = (over, hold);
+            } else if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.peak = (self.peak * release).max(CEILING);
+            }
+            // Exactly 1 while nothing passes the ceiling: then the output is the same to the bit.
+            let target = CEILING / self.peak;
+            self.duck = if target < self.duck { self.duck + (target - self.duck) * attack } else { target };
+            left[i] = bound(l * self.duck);
+            right[i] = bound(r * self.duck);
         }
         let left_over = fabsf(self.low)
             + fabsf(self.high)

@@ -675,3 +675,23 @@ fn sampled_and_hybrid_ep_models_play_through_preamp_pitch_bend_and_pedals() {
         assert!(rig.engine.retired().is_some(), "{source:?}: expected retired model");
     }
 }
+
+#[test]
+fn a_big_chord_is_held_under_full_scale_and_a_note_is_left_alone() {
+    for kind in Kind::ALL {
+        let mut rig = Rig::new(of(kind));
+        rig.on(60, 1.0);
+        let single = peak(&rig.play(1.0));
+        assert!(single < 0.89, "{kind:?}: a single note ({single}) reaches the limiter");
+
+        // Every key twice, struck as hard as can be, 12 dB up.
+        let mut rig = Rig::new(Settings { level: 12.0, ..of(kind) });
+        for (i, key) in (21..=108).chain(21..=108).enumerate() {
+            rig.engine.note_on(Note { id: i as i32, port: 0, channel: (i / 88) as i16, key }, 1.0, |_| {});
+        }
+        let (left, right) = rig.stereo(1.0);
+        let loudest = peak(&left).max(peak(&right));
+        assert!(loudest < 1.0, "{kind:?}: {loudest}");
+        assert!(rms(&left[43200..]) > 0.2, "{kind:?}: the chord is squashed to {}", rms(&left[43200..]));
+    }
+}

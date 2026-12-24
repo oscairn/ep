@@ -23,6 +23,8 @@ The sustain pedal is continuous: half pressed, the dampers rest lightly, and pre
 
 A key throws a hammer at a few damped modes of vibration. A faster hammer touches for less time, which is what brings the upper modes out. How far the part moves goes through its pickup's curve, one for each note and read at twice the sample rate, so a hard strike barks and a chord does not smear. A repeated note strikes the part as it is then moving.
 
+The output stays under full scale: a limiter holds its peaks at -1 dBFS, and what passes before it catches up bends smoothly below 0 dBFS. A note at the default Level stays under -1 dBFS and is left alone, as are most small chords; a big chord comes through at about that ceiling, held down rather than clipped.
+
 It is a model of the kind of instrument, not a copy of one: the hammer's push has a fixed shape, the built-in modes come from beam and string theory, and the other built-in values are starting points: not measured from any instrument, and not yet tuned by ear.
 
 ## Models
