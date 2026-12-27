@@ -16,7 +16,7 @@ mod voice;
 
 use alloc::boxed::Box;
 use alloc::vec;
-pub use model::{Attack, Cabinet, Clavinet, ClavinetPickup, ClavinetRocker, KeyVoicing, Kind, Mode, Model, Thump, TremoloShape, MODES};
+pub use model::{Attack, Cabinet, CabinetCurve, Clavinet, ClavinetPickup, ClavinetRocker, KeyVoicing, Kind, Mode, Model, Thump, TremoloShape, MODES};
 use preamp::{Mechanics, Preamp, PreampVoicing};
 pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
 use voice::{Batch, Pickup, State, Strike, Voice};
@@ -80,6 +80,10 @@ pub struct Settings {
     pub clavinet_mute: f32,
     /// Clavinet D6 4-band rocker EQ switches.
     pub clavinet_rocker: ClavinetRocker,
+    /// Optional cabinet override (`None` = use active model's cabinet curve).
+    pub cabinet: Option<Cabinet>,
+    /// Optional tremolo shape override (`None` = use active model's tremolo shape).
+    pub tremolo_shape: Option<TremoloShape>,
 }
 
 pub struct Engine {
@@ -96,7 +100,7 @@ pub struct Engine {
     stamp: u32,
     /// Preamp voicing captured from the last note struck (so changing Type leaves sounding notes alone).
     active_kind: Kind,
-    active_cabinet: Cabinet,
+    active_cabinet: CabinetCurve,
     active_tremolo_shape: TremoloShape,
     active_tremolo_stereo: Option<bool>,
     active_model_rocker: ClavinetRocker,
@@ -458,8 +462,8 @@ impl Engine {
             self.mechanics.run(&thump, &attack, &mut noise[..n]);
             let preamp_voicing = PreampVoicing {
                 kind: self.active_kind,
-                cabinet: self.active_cabinet,
-                tremolo_shape: self.active_tremolo_shape,
+                cabinet: self.settings.cabinet.map_or(self.active_cabinet, Cabinet::curve),
+                tremolo_shape: self.settings.tremolo_shape.unwrap_or(self.active_tremolo_shape),
                 tremolo_stereo: self.active_tremolo_stereo.unwrap_or(self.settings.tremolo_stereo),
                 rocker: self.active_model_rocker.combine(self.settings.clavinet_rocker),
             };
@@ -492,6 +496,8 @@ impl Default for Settings {
             clavinet_pickup: ClavinetPickup::Cb,
             clavinet_mute: 0.0,
             clavinet_rocker: ClavinetRocker::OFF,
+            cabinet: None,
+            tremolo_shape: None,
         }
     }
 }

@@ -314,6 +314,19 @@
     },
     {
      "element": "list",
+     "label": "Tremolo Shape",
+     "parameter": {
+      "id": 26
+     },
+     "place": {
+      "x": 8,
+      "y": 3,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
      "label": "Rocker Brilliant",
      "parameter": {
       "id": 21
@@ -361,6 +374,19 @@
       "x": 12,
       "y": 4,
       "w": 4,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Cabinet",
+     "parameter": {
+      "id": 25
+     },
+     "place": {
+      "x": 0,
+      "y": 5,
+      "w": 8,
       "h": 1
      }
     }

@@ -60,7 +60,7 @@ pub struct Attack {
     pub click_decay: f32,
 }
 
-/// The preamp/speaker cabinet voicing profile.
+/// Named preamp/speaker cabinet voicing preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cabinet {
     Suitcase4x10 = 0,
@@ -68,6 +68,108 @@ pub enum Cabinet {
     Wurli200a = 2,
     ClavinetD6 = 3,
     Direct = 4,
+}
+
+/// Data-driven preamp/speaker cabinet voicing filter curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CabinetCurve {
+    /// False for flat DI bypass (`Direct`: DC-blocked only).
+    pub enabled: bool,
+    /// High-pass corner frequency, Hz.
+    pub hp_hz: f32,
+    /// Low-pass speaker rolloff frequency, Hz.
+    pub lp_hz: f32,
+    /// Low-end body shelf frequency, Hz, and gain (0 = off).
+    pub body_hz: f32,
+    pub body_gain: f32,
+    /// Midrange band low/high corners, Hz, and gain (negative = scoop, positive = boost, 0 = off).
+    pub mid_lo_hz: f32,
+    pub mid_hi_hz: f32,
+    pub mid_gain: f32,
+    /// Presence/chime band low/high corners, Hz, and gain (0 = off).
+    pub pres_lo_hz: f32,
+    pub pres_hi_hz: f32,
+    pub pres_gain: f32,
+}
+
+impl CabinetCurve {
+    /// Flat DI bypass (DC-blocked only).
+    pub const DIRECT: CabinetCurve = CabinetCurve {
+        enabled: false,
+        hp_hz: 20.0,
+        lp_hz: 20000.0,
+        body_hz: 125.0,
+        body_gain: 0.0,
+        mid_lo_hz: 280.0,
+        mid_hi_hz: 750.0,
+        mid_gain: 0.0,
+        pres_lo_hz: 1500.0,
+        pres_hi_hz: 3800.0,
+        pres_gain: 0.0,
+    };
+}
+
+impl Cabinet {
+    pub const ALL: [Cabinet; 5] = [Cabinet::Suitcase4x10, Cabinet::Twin, Cabinet::Wurli200a, Cabinet::ClavinetD6, Cabinet::Direct];
+
+    /// The built-in [`CabinetCurve`] for this named preset.
+    pub const fn curve(self) -> CabinetCurve {
+        match self {
+            Cabinet::Suitcase4x10 => CabinetCurve {
+                enabled: true,
+                hp_hz: 38.0,
+                lp_hz: 5200.0,
+                body_hz: 125.0,
+                body_gain: 0.24,
+                mid_lo_hz: 280.0,
+                mid_hi_hz: 750.0,
+                mid_gain: -0.16,
+                pres_lo_hz: 1500.0,
+                pres_hi_hz: 3800.0,
+                pres_gain: 0.14,
+            },
+            Cabinet::Twin => CabinetCurve {
+                enabled: true,
+                hp_hz: 55.0,
+                lp_hz: 7200.0,
+                body_hz: 125.0,
+                body_gain: 0.0,
+                mid_lo_hz: 280.0,
+                mid_hi_hz: 750.0,
+                mid_gain: -0.28,
+                pres_lo_hz: 2000.0,
+                pres_hi_hz: 4800.0,
+                pres_gain: 0.24,
+            },
+            Cabinet::Wurli200a => CabinetCurve {
+                enabled: true,
+                hp_hz: 100.0,
+                lp_hz: 3800.0,
+                body_hz: 125.0,
+                body_gain: 0.0,
+                mid_lo_hz: 580.0,
+                mid_hi_hz: 1450.0,
+                mid_gain: 0.62,
+                pres_lo_hz: 1500.0,
+                pres_hi_hz: 3800.0,
+                pres_gain: 0.0,
+            },
+            Cabinet::ClavinetD6 => CabinetCurve {
+                enabled: true,
+                hp_hz: 80.0,
+                lp_hz: 9500.0,
+                body_hz: 125.0,
+                body_gain: 0.0,
+                mid_lo_hz: 280.0,
+                mid_hi_hz: 750.0,
+                mid_gain: 0.0,
+                pres_lo_hz: 1100.0,
+                pres_hi_hz: 3600.0,
+                pres_gain: 0.32,
+            },
+            Cabinet::Direct => CabinetCurve::DIRECT,
+        }
+    }
 }
 
 /// The tremolo modulation waveform.
@@ -195,7 +297,7 @@ pub struct Model {
     pub damper: f32,
     pub thump: Thump,
     pub attack: Attack,
-    pub cabinet: Cabinet,
+    pub cabinet: CabinetCurve,
     pub tremolo_shape: TremoloShape,
     /// Optional model-specified stereo/mono tremolo mode; `None` follows the player's Tremolo Mode setting.
     pub tremolo_stereo: Option<bool>,
@@ -249,7 +351,7 @@ impl Model {
                         click_hi_hz: 2200.0,
                         click_decay: 0.008,
                     },
-                    cabinet: Cabinet::Suitcase4x10,
+                    cabinet: Cabinet::Suitcase4x10.curve(),
                     tremolo_shape: TremoloShape::OpticalSuitcase,
                     tremolo_stereo: None,
                     clavinet: Clavinet::DEFAULT,
@@ -281,7 +383,7 @@ impl Model {
                         click_hi_hz: 3500.0,
                         click_decay: 0.006,
                     },
-                    cabinet: Cabinet::Wurli200a,
+                    cabinet: Cabinet::Wurli200a.curve(),
                     tremolo_shape: TremoloShape::OpticalReed,
                     tremolo_stereo: None,
                     clavinet: Clavinet::DEFAULT,
@@ -320,7 +422,7 @@ impl Model {
                         click_hi_hz: 5200.0,
                         click_decay: 0.0045,
                     },
-                    cabinet: Cabinet::ClavinetD6,
+                    cabinet: Cabinet::ClavinetD6.curve(),
                     tremolo_shape: TremoloShape::Sine,
                     tremolo_stereo: None,
                     clavinet: Clavinet::DEFAULT,

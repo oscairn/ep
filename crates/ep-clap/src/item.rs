@@ -3,7 +3,7 @@
 //! size, every field and every range are checked before the engine sees a value.
 
 use oscairn_ep_core::{
-    Attack, Cabinet, ClavinetPickup, KeyVoicing, Kind, LoadedModel, Mode, Model, SampleBank, SampleRegion, SourceKind, Thump, TremoloShape, MODES,
+    Attack, Cabinet, CabinetCurve, ClavinetPickup, KeyVoicing, Kind, LoadedModel, Mode, Model, SampleBank, SampleRegion, SourceKind, Thump, TremoloShape, MODES,
 };
 use oscairn_sample_io::pack::{Decoder, Found, Pack};
 use oscairn_sample_playback::SampleView;
@@ -75,7 +75,7 @@ struct Document {
     damper: Option<f32>,
     thump: Option<ThumpDocument>,
     attack: Option<AttackDocument>,
-    cabinet: Option<String>,
+    cabinet: Option<CabinetDocument>,
     tremolo: Option<TremoloDocument>,
     clavinet: Option<ClavinetDocument>,
     voicing: Option<Vec<VoicingDocument>>,
@@ -99,6 +99,38 @@ struct AttackDocument {
     click_hi_hz: Option<f32>,
     #[serde(rename = "clickDecay")]
     click_decay: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CabinetDocument {
+    Preset(String),
+    Curve(CabinetCurveDocument),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CabinetCurveDocument {
+    #[serde(rename = "hpHz")]
+    hp_hz: Option<f32>,
+    #[serde(rename = "lpHz")]
+    lp_hz: Option<f32>,
+    #[serde(rename = "bodyHz")]
+    body_hz: Option<f32>,
+    #[serde(rename = "bodyGain")]
+    body_gain: Option<f32>,
+    #[serde(rename = "midLoHz")]
+    mid_lo_hz: Option<f32>,
+    #[serde(rename = "midHiHz")]
+    mid_hi_hz: Option<f32>,
+    #[serde(rename = "midGain")]
+    mid_gain: Option<f32>,
+    #[serde(rename = "presLoHz")]
+    pres_lo_hz: Option<f32>,
+    #[serde(rename = "presHiHz")]
+    pres_hi_hz: Option<f32>,
+    #[serde(rename = "presGain")]
+    pres_gain: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -335,13 +367,71 @@ pub fn parse_item(text: &str) -> Result<ParsedItem, String> {
         }
     }
     if let Some(cab) = d.cabinet {
-        m.cabinet = match cab.as_str() {
-            "suitcase-4x10" => Cabinet::Suitcase4x10,
-            "twin" => Cabinet::Twin,
-            "wurli-200a" => Cabinet::Wurli200a,
-            "clavinet-d6" => Cabinet::ClavinetD6,
-            "direct" => Cabinet::Direct,
-            _ => return Err(format!("cabinet is {cab:?}, not \"suitcase-4x10\", \"twin\", \"wurli-200a\", \"clavinet-d6\" or \"direct\"")),
+        m.cabinet = match cab {
+            CabinetDocument::Preset(name) => match name.as_str() {
+                "suitcase-4x10" => Cabinet::Suitcase4x10.curve(),
+                "twin" => Cabinet::Twin.curve(),
+                "wurli-200a" => Cabinet::Wurli200a.curve(),
+                "clavinet-d6" => Cabinet::ClavinetD6.curve(),
+                "direct" => Cabinet::Direct.curve(),
+                _ => return Err(format!("cabinet is {name:?}, not \"suitcase-4x10\", \"twin\", \"wurli-200a\", \"clavinet-d6\" or \"direct\"")),
+            },
+            CabinetDocument::Curve(c) => {
+                let base = m.cabinet;
+                let curve = CabinetCurve {
+                    enabled: true,
+                    hp_hz: match c.hp_hz {
+                        Some(v) => within("cabinet.hpHz", v, 10.0, 1000.0)?,
+                        None => base.hp_hz,
+                    },
+                    lp_hz: match c.lp_hz {
+                        Some(v) => within("cabinet.lpHz", v, 500.0, 20000.0)?,
+                        None => base.lp_hz,
+                    },
+                    body_hz: match c.body_hz {
+                        Some(v) => within("cabinet.bodyHz", v, 20.0, 1000.0)?,
+                        None => base.body_hz,
+                    },
+                    body_gain: match c.body_gain {
+                        Some(v) => within("cabinet.bodyGain", v, -2.0, 2.0)?,
+                        None => base.body_gain,
+                    },
+                    mid_lo_hz: match c.mid_lo_hz {
+                        Some(v) => within("cabinet.midLoHz", v, 50.0, 8000.0)?,
+                        None => base.mid_lo_hz,
+                    },
+                    mid_hi_hz: match c.mid_hi_hz {
+                        Some(v) => within("cabinet.midHiHz", v, 100.0, 12000.0)?,
+                        None => base.mid_hi_hz,
+                    },
+                    mid_gain: match c.mid_gain {
+                        Some(v) => within("cabinet.midGain", v, -2.0, 2.0)?,
+                        None => base.mid_gain,
+                    },
+                    pres_lo_hz: match c.pres_lo_hz {
+                        Some(v) => within("cabinet.presLoHz", v, 200.0, 12000.0)?,
+                        None => base.pres_lo_hz,
+                    },
+                    pres_hi_hz: match c.pres_hi_hz {
+                        Some(v) => within("cabinet.presHiHz", v, 400.0, 18000.0)?,
+                        None => base.pres_hi_hz,
+                    },
+                    pres_gain: match c.pres_gain {
+                        Some(v) => within("cabinet.presGain", v, -2.0, 2.0)?,
+                        None => base.pres_gain,
+                    },
+                };
+                if curve.hp_hz >= curve.lp_hz {
+                    return Err("cabinet.hpHz must be less than cabinet.lpHz".into());
+                }
+                if curve.mid_lo_hz >= curve.mid_hi_hz {
+                    return Err("cabinet.midLoHz must be less than cabinet.midHiHz".into());
+                }
+                if curve.pres_lo_hz >= curve.pres_hi_hz {
+                    return Err("cabinet.presLoHz must be less than cabinet.presHiHz".into());
+                }
+                curve
+            }
         };
     }
     if let Some(tr) = d.tremolo {

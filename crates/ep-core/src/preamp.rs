@@ -2,7 +2,7 @@
 //! What every note shares: the drive at twice the sample rate, the way down to one, the tone controls, cabinet
 //! voicing and optical tremolo; and the noise of the mechanics (both key-on impacts and key-off dampers).
 
-use crate::model::{Attack, Cabinet, ClavinetRocker, Kind, Thump, TremoloShape};
+use crate::model::{Attack, CabinetCurve, ClavinetRocker, Kind, Thump, TremoloShape};
 use crate::{Settings, CHUNK};
 use core::f32::consts::{LN_10, PI, TAU};
 use libm::{cosf, expf, fabsf, hypotf, powf, sinf};
@@ -11,7 +11,7 @@ use libm::{cosf, expf, fabsf, hypotf, powf, sinf};
 #[derive(Clone, Copy)]
 pub struct PreampVoicing {
     pub kind: Kind,
-    pub cabinet: Cabinet,
+    pub cabinet: CabinetCurve,
     pub tremolo_shape: TremoloShape,
     pub tremolo_stereo: bool,
     pub rocker: ClavinetRocker,
@@ -195,18 +195,11 @@ impl Preamp {
         self.halve(1, bus_r, &mut ch[1][..n]);
 
         let (low, high, dc) = (follow(180.0, self.rate), follow(2200.0, self.rate), follow(8.0, self.rate));
-        // Suitcase 4x10 cabinet voicing: 38 Hz tight sub-HPF, 125 Hz warm cabinet punch, 450 Hz scoop,
-        // 2.4 kHz bell presence, smooth 5.2 kHz speaker rolloff.
-        let (tine_hp, tine_lp, tine_body) = (follow(38.0, self.rate), follow(5200.0, self.rate), follow(125.0, self.rate));
-        let (tine_mlo, tine_mhi) = (follow(280.0, self.rate), follow(750.0, self.rate));
-        let (tine_plo, tine_phi) = (follow(1500.0, self.rate), follow(3800.0, self.rate));
-        // Twin 2x12 open-back voicing: 55 Hz HPF, deeper 500 Hz scoop, sparkling 3.2 kHz chime, 7.2 kHz rolloff.
-        let (twin_hp, twin_lp) = (follow(55.0, self.rate), follow(7200.0, self.rate));
-        let (twin_plo, twin_phi) = (follow(2000.0, self.rate), follow(4800.0, self.rate));
-        // Wurlitzer 200A dual-speaker voicing: 100 Hz HPF, resonant 800-1300 Hz midrange bite, 3.8 kHz rolloff.
-        let (reed_hp, reed_lp, reed_mlo, reed_mhi) = (follow(100.0, self.rate), follow(3800.0, self.rate), follow(580.0, self.rate), follow(1450.0, self.rate));
-        // Clavinet D6 preamp voicing: 80 Hz HPF, 1.2-3.5 kHz funk presence, crisp 9.5 kHz air smoothing.
-        let (clav_hp, clav_lp, clav_plo, clav_phi) = (follow(80.0, self.rate), follow(9500.0, self.rate), follow(1100.0, self.rate), follow(3600.0, self.rate));
+        // Data-driven preamp/speaker cabinet voicing filter coefficients.
+        let cab = voicing.cabinet;
+        let (cab_hp, cab_lp, cab_body) = (follow(cab.hp_hz, self.rate), follow(cab.lp_hz, self.rate), follow(cab.body_hz, self.rate));
+        let (cab_mlo, cab_mhi) = (follow(cab.mid_lo_hz, self.rate), follow(cab.mid_hi_hz, self.rate));
+        let (cab_plo, cab_phi) = (follow(cab.pres_lo_hz, self.rate), follow(cab.pres_hi_hz, self.rate));
         // Clavinet D6 4-band passive rocker EQ corner frequencies.
         let (rk_soft, rk_mlo, rk_mhi) = (follow(1200.0, self.rate), follow(500.0, self.rate), follow(1400.0, self.rate));
         let (rk_tlo, rk_thi, rk_bril) = (follow(1800.0, self.rate), follow(4500.0, self.rate), follow(4000.0, self.rate));
@@ -227,52 +220,29 @@ impl Preamp {
                 peak = peak.max(fabsf(x));
                 self.dc[c] += dc * (x - self.dc[c]);
                 let x = x - self.dc[c];
-                let mut x = match voicing.cabinet {
-                    Cabinet::Suitcase4x10 => {
-                        self.v_hp[c] += tine_hp * (x - self.v_hp[c]);
-                        let hp = x - self.v_hp[c];
-                        self.v_lp[c] += tine_lp * (hp - self.v_lp[c]);
-                        let base = self.v_lp[c];
-                        self.v_body[c] += tine_body * (base - self.v_body[c]);
-                        self.v_mid_lo[c] += tine_mlo * (base - self.v_mid_lo[c]);
-                        self.v_mid_hi[c] += tine_mhi * (base - self.v_mid_hi[c]);
-                        self.v_pres_lo[c] += tine_plo * (base - self.v_pres_lo[c]);
-                        self.v_pres_hi[c] += tine_phi * (base - self.v_pres_hi[c]);
-                        let mid_scoop = self.v_mid_hi[c] - self.v_mid_lo[c];
-                        let presence = self.v_pres_hi[c] - self.v_pres_lo[c];
-                        base + 0.24 * self.v_body[c] - 0.16 * mid_scoop + 0.14 * presence
+                let mut x = if cab.enabled {
+                    self.v_hp[c] += cab_hp * (x - self.v_hp[c]);
+                    let hp = x - self.v_hp[c];
+                    self.v_lp[c] += cab_lp * (hp - self.v_lp[c]);
+                    let base = self.v_lp[c];
+                    let mut y = base;
+                    if cab.body_gain != 0.0 {
+                        self.v_body[c] += cab_body * (base - self.v_body[c]);
+                        y += cab.body_gain * self.v_body[c];
                     }
-                    Cabinet::Twin => {
-                        self.v_hp[c] += twin_hp * (x - self.v_hp[c]);
-                        let hp = x - self.v_hp[c];
-                        self.v_lp[c] += twin_lp * (hp - self.v_lp[c]);
-                        let base = self.v_lp[c];
-                        self.v_mid_lo[c] += tine_mlo * (base - self.v_mid_lo[c]);
-                        self.v_mid_hi[c] += tine_mhi * (base - self.v_mid_hi[c]);
-                        self.v_pres_lo[c] += twin_plo * (base - self.v_pres_lo[c]);
-                        self.v_pres_hi[c] += twin_phi * (base - self.v_pres_hi[c]);
-                        let mid_scoop = self.v_mid_hi[c] - self.v_mid_lo[c];
-                        let chime = self.v_pres_hi[c] - self.v_pres_lo[c];
-                        base - 0.28 * mid_scoop + 0.24 * chime
+                    if cab.mid_gain != 0.0 {
+                        self.v_mid_lo[c] += cab_mlo * (base - self.v_mid_lo[c]);
+                        self.v_mid_hi[c] += cab_mhi * (base - self.v_mid_hi[c]);
+                        y += cab.mid_gain * (self.v_mid_hi[c] - self.v_mid_lo[c]);
                     }
-                    Cabinet::Wurli200a => {
-                        self.v_hp[c] += reed_hp * (x - self.v_hp[c]);
-                        let hp = x - self.v_hp[c];
-                        self.v_lp[c] += reed_lp * (hp - self.v_lp[c]);
-                        self.v_mid_lo[c] += reed_mlo * (self.v_lp[c] - self.v_mid_lo[c]);
-                        self.v_mid_hi[c] += reed_mhi * (self.v_lp[c] - self.v_mid_hi[c]);
-                        self.v_lp[c] + 0.62 * (self.v_mid_hi[c] - self.v_mid_lo[c])
+                    if cab.pres_gain != 0.0 {
+                        self.v_pres_lo[c] += cab_plo * (base - self.v_pres_lo[c]);
+                        self.v_pres_hi[c] += cab_phi * (base - self.v_pres_hi[c]);
+                        y += cab.pres_gain * (self.v_pres_hi[c] - self.v_pres_lo[c]);
                     }
-                    Cabinet::ClavinetD6 => {
-                        self.v_hp[c] += clav_hp * (x - self.v_hp[c]);
-                        let hp = x - self.v_hp[c];
-                        self.v_lp[c] += clav_lp * (hp - self.v_lp[c]);
-                        let base = self.v_lp[c];
-                        self.v_pres_lo[c] += clav_plo * (base - self.v_pres_lo[c]);
-                        self.v_pres_hi[c] += clav_phi * (base - self.v_pres_hi[c]);
-                        base + 0.32 * (self.v_pres_hi[c] - self.v_pres_lo[c])
-                    }
-                    Cabinet::Direct => x,
+                    y
+                } else {
+                    x
                 };
                 if rocker_active {
                     self.r_soft[c] += rk_soft * (x - self.r_soft[c]);

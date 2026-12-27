@@ -420,6 +420,18 @@ fn nothing_the_player_does_breaks_it() {
                         medium: next(2) == 1,
                         soft: next(2) == 1,
                     },
+                    cabinet: match next(6) {
+                        0 => None,
+                        i => Some(oscairn_ep_core::Cabinet::ALL[(i - 1) as usize]),
+                    },
+                    tremolo_shape: match next(6) {
+                        0 => None,
+                        1 => Some(oscairn_ep_core::TremoloShape::OpticalSuitcase),
+                        2 => Some(oscairn_ep_core::TremoloShape::OpticalReed),
+                        3 => Some(oscairn_ep_core::TremoloShape::Sine),
+                        4 => Some(oscairn_ep_core::TremoloShape::Triangle),
+                        _ => Some(oscairn_ep_core::TremoloShape::Square),
+                    },
                 };
                 rig.engine.set(s);
             }
@@ -842,9 +854,9 @@ fn per_key_voicing_table_adjusts_tune_level_bell_and_bark_per_key() {
 
 #[test]
 fn selectable_cabinet_and_tremolo_shapes_work() {
-    use oscairn_ep_core::{Cabinet, LoadedModel, Model, SourceKind, TremoloShape};
+    use oscairn_ep_core::{Cabinet, CabinetCurve, LoadedModel, Model, SourceKind, TremoloShape};
 
-    let render_cab = |cabinet| {
+    let render_cab = |cabinet: CabinetCurve| {
         let mut model = Model::built_in(Kind::Tine);
         model.cabinet = cabinet;
         let mut rig = Rig::new(of(Kind::Tine));
@@ -852,12 +864,48 @@ fn selectable_cabinet_and_tremolo_shapes_work() {
         rig.on(48, 0.8);
         rig.play(0.2)
     };
-    let suitcase = render_cab(Cabinet::Suitcase4x10);
-    let twin = render_cab(Cabinet::Twin);
-    let direct = render_cab(Cabinet::Direct);
+    let suitcase = render_cab(Cabinet::Suitcase4x10.curve());
+    let twin = render_cab(Cabinet::Twin.curve());
+    let direct = render_cab(Cabinet::Direct.curve());
     assert_ne!(suitcase, twin);
     assert_ne!(suitcase, direct);
     assert_ne!(twin, direct);
+
+    // Settings cabinet override: `Some(Cabinet::Direct)` matches `CabinetCurve::DIRECT` to the bit.
+    let mut direct_override = Rig::new(Settings { cabinet: Some(Cabinet::Direct), ..of(Kind::Tine) });
+    direct_override.on(48, 0.8);
+    assert_eq!(direct_override.play(0.2), direct);
+
+    // Settings cabinet override: `Some(Cabinet::Twin)` matches Twin model curve to the bit.
+    let mut twin_override = Rig::new(Settings { cabinet: Some(Cabinet::Twin), ..of(Kind::Tine) });
+    twin_override.on(48, 0.8);
+    assert_eq!(twin_override.play(0.2), twin);
+
+    // Custom numeric CabinetCurve produces distinct, finite voicing.
+    let custom = CabinetCurve {
+        enabled: true,
+        hp_hz: 120.0,
+        lp_hz: 3200.0,
+        body_hz: 180.0,
+        body_gain: 0.4,
+        mid_lo_hz: 400.0,
+        mid_hi_hz: 1200.0,
+        mid_gain: 0.5,
+        pres_lo_hz: 1800.0,
+        pres_hi_hz: 4200.0,
+        pres_gain: -0.2,
+    };
+    let custom_out = render_cab(custom);
+    assert_ne!(custom_out, suitcase);
+    assert_ne!(custom_out, direct);
+
+    // Settings tremolo_shape override switches waveform cleanly.
+    let render_trem = |shape: Option<TremoloShape>| {
+        let mut rig = Rig::new(Settings { tremolo_depth: 0.9, tremolo_rate: 5.0, tremolo_stereo: false, tremolo_shape: shape, ..of(Kind::Tine) });
+        rig.on(60, 0.7);
+        rig.play(0.3)
+    };
+    assert_ne!(render_trem(Some(TremoloShape::Square)), render_trem(Some(TremoloShape::Sine)));
 
     // All 5 tremolo shapes produce smooth finite modulation and honor model stereo override.
     for shape in [TremoloShape::OpticalSuitcase, TremoloShape::OpticalReed, TremoloShape::Sine, TremoloShape::Triangle, TremoloShape::Square] {
