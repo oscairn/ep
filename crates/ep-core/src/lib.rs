@@ -16,8 +16,8 @@ mod voice;
 
 use alloc::boxed::Box;
 use alloc::vec;
-pub use model::{Kind, Mode, Model, Thump, MODES};
-use preamp::{Mechanics, Preamp};
+pub use model::{Attack, Cabinet, CabinetCurve, Clavinet, ClavinetPickup, ClavinetRocker, KeyVoicing, Kind, Mode, Model, Thump, TremoloShape, MODES};
+use preamp::{Mechanics, Preamp, PreampVoicing};
 pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
 use voice::{Batch, Pickup, State, Strike, Voice};
 
@@ -74,6 +74,16 @@ pub struct Settings {
     pub polyphony: usize,
     /// Semitones, 0 to 24.
     pub pitch_bend_range: f32,
+    /// Clavinet D6 pickup selector (`CB`, `CA`, `DB`, `DA`).
+    pub clavinet_pickup: ClavinetPickup,
+    /// Clavinet D6 yarn mute bar engagement (0 to 1).
+    pub clavinet_mute: f32,
+    /// Clavinet D6 4-band rocker EQ switches.
+    pub clavinet_rocker: ClavinetRocker,
+    /// Optional cabinet override (`None` = use active model's cabinet curve).
+    pub cabinet: Option<Cabinet>,
+    /// Optional tremolo shape override (`None` = use active model's tremolo shape).
+    pub tremolo_shape: Option<TremoloShape>,
 }
 
 pub struct Engine {
@@ -88,8 +98,12 @@ pub struct Engine {
     voices: Box<[Voice]>,
     /// Counts the changes to what a voice's modes are made with.
     stamp: u32,
-    /// The Type of the last note struck (used for preamp/speaker voicing so changing Type leaves sounding notes alone).
+    /// Preamp voicing captured from the last note struck (so changing Type leaves sounding notes alone).
     active_kind: Kind,
+    active_cabinet: CabinetCurve,
+    active_tremolo_shape: TremoloShape,
+    active_tremolo_stereo: Option<bool>,
+    active_model_rocker: ClavinetRocker,
     pickup: Pickup,
     /// How far the sustain pedal lifts the dampers: 0 to 1.
     lift: f32,
@@ -115,16 +129,22 @@ impl Engine {
     pub const BYTES: usize = core::mem::size_of::<Self>() + VOICES * core::mem::size_of::<Voice>();
 
     pub fn new(rate: f32, settings: Settings) -> Engine {
+        let built_in = Kind::ALL.map(Model::built_in);
+        let initial = built_in[settings.kind as usize];
         Engine {
             rate,
             settings,
-            built_in: Kind::ALL.map(Model::built_in),
+            built_in,
             installed: None,
             next: None,
             old: None,
             voices: vec![Voice::FREE; VOICES].into_boxed_slice(),
             stamp: 0,
-            active_kind: settings.kind,
+            active_kind: initial.kind,
+            active_cabinet: initial.cabinet,
+            active_tremolo_shape: initial.tremolo_shape,
+            active_tremolo_stereo: initial.tremolo_stereo,
+            active_model_rocker: initial.clavinet.rocker,
             pickup: pickup(&settings),
             lift: 0.0,
             sostenuto: false,
@@ -141,7 +161,12 @@ impl Engine {
         self.lift = 0.0;
         self.sostenuto = false;
         self.pitch_bend = 0.0;
-        self.active_kind = self.settings.kind;
+        let m = self.model();
+        self.active_kind = m.kind;
+        self.active_cabinet = m.cabinet;
+        self.active_tremolo_shape = m.tremolo_shape;
+        self.active_tremolo_stereo = m.tremolo_stereo;
+        self.active_model_rocker = m.clavinet.rocker;
         self.pickup = pickup(&self.settings);
         self.mechanics = Mechanics::new(self.rate);
         self.preamp = Preamp::new(self.rate);
@@ -149,7 +174,7 @@ impl Engine {
 
     pub fn set(&mut self, s: Settings) {
         let old = core::mem::replace(&mut self.settings, s);
-        if (old.kind, old.bell, old.decay) != (s.kind, s.bell, s.decay) {
+        if (old.kind, old.bell, old.decay, old.clavinet_pickup, old.clavinet_mute) != (s.kind, s.bell, s.decay, s.clavinet_pickup, s.clavinet_mute) {
             self.stamp = self.stamp.wrapping_add(1);
         }
     }
@@ -200,15 +225,28 @@ impl Engine {
             // Nothing is heard to glide.
             self.pickup = pickup(&self.settings);
         }
-        self.active_kind = self.settings.kind;
         let (model, source) = self.active_source();
+        self.active_kind = model.kind;
+        self.active_cabinet = model.cabinet;
+        self.active_tremolo_shape = model.tremolo_shape;
+        self.active_tremolo_stereo = model.tremolo_stereo;
+        self.active_model_rocker = model.clavinet.rocker;
+        let voicing = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).map_or(KeyVoicing::NEUTRAL, |m| m.key_voicing(note.key));
         let s = &self.settings;
+        let clavinet_pickup = if s.clavinet_pickup != ClavinetPickup::Cb { s.clavinet_pickup } else { model.clavinet.pickup };
+        let clavinet_mute = (model.clavinet.mute + s.clavinet_mute).clamp(0.0, 1.0);
+        let vel_clamped = velocity.clamp(0.0, 1.0);
         let strike = Strike {
-            velocity: libm::powf(velocity.clamp(0.0, 1.0), 2.4 * s.velocity),
+            velocity: libm::powf(vel_clamped, 2.4 * s.velocity),
             hardness: s.hardness,
             bell: libm::powf(8.0, 2.0 * s.bell - 1.0) * (4.0 * s.bell).min(1.0),
             decay: libm::powf(4.0, 2.0 * s.decay - 1.0),
         };
+        if s.noise > 0.0 {
+            let mech_vel = 0.25 + 0.75 * vel_clamped;
+            let noise_gain = 2.0 * s.noise * mech_vel;
+            self.mechanics.strike(model.attack.thud_level * noise_gain, model.attack.click_level * noise_gain);
+        }
         let string = Note { id: -1, ..note };
         let mut again = None;
         for (i, v) in self.voices.iter_mut().enumerate() {
@@ -229,7 +267,7 @@ impl Engine {
             v.note_tuning = 0.0;
             v.volume_target = 1.0;
             v.set_damper(0.0);
-            v.strike(&model, source, bank, strike, self.rate);
+            v.strike(&model, source, bank, voicing, strike, self.rate);
             return;
         }
         self.limit(self.effective_polyphony() - 1);
@@ -242,8 +280,8 @@ impl Engine {
         let pitch_semitones = self.pitch_bend * self.settings.pitch_bend_range;
         let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
         let v = &mut self.voices[i];
-        v.start(note, self.stamp, &model, source, bank, strike, pitch_semitones, self.rate);
-        v.strike(&model, source, bank, strike, self.rate);
+        v.start(note, self.stamp, &model, source, bank, voicing, clavinet_pickup, clavinet_mute, strike, pitch_semitones, self.rate);
+        v.strike(&model, source, bank, voicing, strike, self.rate);
     }
 
     fn effective_polyphony(&self) -> usize {
@@ -372,7 +410,9 @@ impl Engine {
     /// Renders into both sides, replacing what they hold. `ended` is given each note that is over.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(Note)) {
         self.limit(self.effective_polyphony());
-        let thump = self.model().thump;
+        let active_model = self.model();
+        let thump = active_model.thump;
+        let attack = active_model.attack;
         let damp_rate = libm::powf(4.0, 1.0 - 2.0 * self.settings.damper);
         let bend_semitones = self.pitch_bend * self.settings.pitch_bend_range;
         for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
@@ -387,8 +427,10 @@ impl Engine {
             self.pickup.reach += (to.reach - self.pickup.reach) * near;
             self.pickup.offset += (to.offset - self.pickup.offset) * near;
 
-            let mut bus = [0.0f32; 2 * CHUNK];
-            let bus = &mut bus[..2 * n];
+            let mut bus_l = [0.0f32; 2 * CHUNK];
+            let mut bus_r = [0.0f32; 2 * CHUNK];
+            let bus_l = &mut bus_l[..2 * n];
+            let bus_r = &mut bus_r[..2 * n];
             let up = (1.0 - self.lift) * (1.0 - self.lift) * damp_rate;
             let smooth = (n as f32 / (0.005 * self.rate)).min(1.0);
             let bank = self.installed.as_deref().and_then(|m| m.samples.as_ref());
@@ -408,17 +450,24 @@ impl Engine {
                 let pitch_target = bend_semitones + v.note_tuning;
                 let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
                 v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
-                batch.render(&mut self.voices, i, bus, self.pickup, bank, &mut over);
+                batch.render(&mut self.voices, i, bus_l, bus_r, self.pickup, bank, &mut over);
             }
-            batch.flush(&mut self.voices, bus, bank, &mut over);
+            batch.flush(&mut self.voices, bus_l, bus_r, bank, &mut over);
             if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
                 if let Some(next_model) = self.next.take() {
                     self.old = core::mem::replace(&mut self.installed, next_model);
                 }
             }
             let mut noise = [0.0f32; CHUNK];
-            self.mechanics.run(&thump, &mut noise[..n]);
-            self.preamp.run(bus, &noise, self.active_kind, &self.settings, left, right);
+            self.mechanics.run(&thump, &attack, &mut noise[..n]);
+            let preamp_voicing = PreampVoicing {
+                kind: self.active_kind,
+                cabinet: self.settings.cabinet.map_or(self.active_cabinet, Cabinet::curve),
+                tremolo_shape: self.settings.tremolo_shape.unwrap_or(self.active_tremolo_shape),
+                tremolo_stereo: self.active_tremolo_stereo.unwrap_or(self.settings.tremolo_stereo),
+                rocker: self.active_model_rocker.combine(self.settings.clavinet_rocker),
+            };
+            self.preamp.run(bus_l, bus_r, &noise, preamp_voicing, &self.settings, left, right);
         }
     }
 }
@@ -444,6 +493,11 @@ impl Default for Settings {
             level: 0.0,
             polyphony: MAX_POLYPHONY,
             pitch_bend_range: 2.0,
+            clavinet_pickup: ClavinetPickup::Cb,
+            clavinet_mute: 0.0,
+            clavinet_rocker: ClavinetRocker::OFF,
+            cabinet: None,
+            tremolo_shape: None,
         }
     }
 }

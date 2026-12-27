@@ -2,7 +2,9 @@
 //! Model items (RFC 0052): the document of an installed electric piano, `docs/models.md`. A file is outside input: its
 //! size, every field and every range are checked before the engine sees a value.
 
-use oscairn_ep_core::{Kind, LoadedModel, Mode, Model, SampleBank, SampleRegion, SourceKind, Thump, MODES};
+use oscairn_ep_core::{
+    Attack, Cabinet, CabinetCurve, ClavinetPickup, KeyVoicing, Kind, LoadedModel, Mode, Model, SampleBank, SampleRegion, SourceKind, Thump, TremoloShape, MODES,
+};
 use oscairn_sample_io::pack::{Decoder, Found, Pack};
 use oscairn_sample_playback::SampleView;
 use samplepack::waveform::{Waveform, MAX_BYTES as MAX_WAVEFORM_BYTES};
@@ -40,6 +42,7 @@ pub struct ParsedItem {
     pub source: SourceKind,
     pub model: Model,
     pub notes: Option<NotesSpec>,
+    pub voicing: Option<Box<[KeyVoicing; 128]>>,
 }
 
 /// An external audio asset dependency (waveform or sample) for `oscairn.asset-dependencies`.
@@ -71,7 +74,97 @@ struct Document {
     corner: Option<f32>,
     damper: Option<f32>,
     thump: Option<ThumpDocument>,
+    attack: Option<AttackDocument>,
+    cabinet: Option<CabinetDocument>,
+    tremolo: Option<TremoloDocument>,
+    clavinet: Option<ClavinetDocument>,
+    voicing: Option<Vec<VoicingDocument>>,
     level: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttackDocument {
+    #[serde(rename = "thudLevel")]
+    thud_level: Option<f32>,
+    #[serde(rename = "thudHz")]
+    thud_hz: Option<f32>,
+    #[serde(rename = "thudDecay")]
+    thud_decay: Option<f32>,
+    #[serde(rename = "clickLevel")]
+    click_level: Option<f32>,
+    #[serde(rename = "clickLoHz")]
+    click_lo_hz: Option<f32>,
+    #[serde(rename = "clickHiHz")]
+    click_hi_hz: Option<f32>,
+    #[serde(rename = "clickDecay")]
+    click_decay: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CabinetDocument {
+    Preset(String),
+    Curve(CabinetCurveDocument),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CabinetCurveDocument {
+    #[serde(rename = "hpHz")]
+    hp_hz: Option<f32>,
+    #[serde(rename = "lpHz")]
+    lp_hz: Option<f32>,
+    #[serde(rename = "bodyHz")]
+    body_hz: Option<f32>,
+    #[serde(rename = "bodyGain")]
+    body_gain: Option<f32>,
+    #[serde(rename = "midLoHz")]
+    mid_lo_hz: Option<f32>,
+    #[serde(rename = "midHiHz")]
+    mid_hi_hz: Option<f32>,
+    #[serde(rename = "midGain")]
+    mid_gain: Option<f32>,
+    #[serde(rename = "presLoHz")]
+    pres_lo_hz: Option<f32>,
+    #[serde(rename = "presHiHz")]
+    pres_hi_hz: Option<f32>,
+    #[serde(rename = "presGain")]
+    pres_gain: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TremoloDocument {
+    shape: Option<String>,
+    stereo: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClavinetDocument {
+    pickup: Option<String>,
+    rocker: Option<RockerDocument>,
+    mute: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RockerDocument {
+    brilliant: Option<bool>,
+    treble: Option<bool>,
+    medium: Option<bool>,
+    soft: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoicingDocument {
+    key: u8,
+    tune: Option<f32>,
+    level: Option<f32>,
+    bell: Option<f32>,
+    bark: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -238,7 +331,186 @@ pub fn parse_item(text: &str) -> Result<ParsedItem, String> {
             noise_hz: within("thump.noise", t.noise, 20.0, 10000.0)?,
         };
     }
-    Ok(ParsedItem { id: d.info.id, source, model: m, notes })
+    if let Some(a) = d.attack {
+        m.attack = Attack {
+            thud_level: match a.thud_level {
+                Some(v) => within("attack.thudLevel", v, 0.0, 1.0)?,
+                None => m.attack.thud_level,
+            },
+            thud_hz: match a.thud_hz {
+                Some(v) => within("attack.thudHz", v, 20.0, 2000.0)?,
+                None => m.attack.thud_hz,
+            },
+            thud_decay: match a.thud_decay {
+                Some(v) => within("attack.thudDecay", v, 0.002, 0.5)?,
+                None => m.attack.thud_decay,
+            },
+            click_level: match a.click_level {
+                Some(v) => within("attack.clickLevel", v, 0.0, 1.0)?,
+                None => m.attack.click_level,
+            },
+            click_lo_hz: match a.click_lo_hz {
+                Some(v) => within("attack.clickLoHz", v, 50.0, 12000.0)?,
+                None => m.attack.click_lo_hz,
+            },
+            click_hi_hz: match a.click_hi_hz {
+                Some(v) => within("attack.clickHiHz", v, 100.0, 18000.0)?,
+                None => m.attack.click_hi_hz,
+            },
+            click_decay: match a.click_decay {
+                Some(v) => within("attack.clickDecay", v, 0.001, 0.2)?,
+                None => m.attack.click_decay,
+            },
+        };
+        if m.attack.click_lo_hz >= m.attack.click_hi_hz {
+            return Err("attack.clickLoHz must be less than attack.clickHiHz".into());
+        }
+    }
+    if let Some(cab) = d.cabinet {
+        m.cabinet = match cab {
+            CabinetDocument::Preset(name) => match name.as_str() {
+                "suitcase-4x10" => Cabinet::Suitcase4x10.curve(),
+                "twin" => Cabinet::Twin.curve(),
+                "wurli-200a" => Cabinet::Wurli200a.curve(),
+                "clavinet-d6" => Cabinet::ClavinetD6.curve(),
+                "direct" => Cabinet::Direct.curve(),
+                _ => return Err(format!("cabinet is {name:?}, not \"suitcase-4x10\", \"twin\", \"wurli-200a\", \"clavinet-d6\" or \"direct\"")),
+            },
+            CabinetDocument::Curve(c) => {
+                let base = m.cabinet;
+                let curve = CabinetCurve {
+                    enabled: true,
+                    hp_hz: match c.hp_hz {
+                        Some(v) => within("cabinet.hpHz", v, 10.0, 1000.0)?,
+                        None => base.hp_hz,
+                    },
+                    lp_hz: match c.lp_hz {
+                        Some(v) => within("cabinet.lpHz", v, 500.0, 20000.0)?,
+                        None => base.lp_hz,
+                    },
+                    body_hz: match c.body_hz {
+                        Some(v) => within("cabinet.bodyHz", v, 20.0, 1000.0)?,
+                        None => base.body_hz,
+                    },
+                    body_gain: match c.body_gain {
+                        Some(v) => within("cabinet.bodyGain", v, -2.0, 2.0)?,
+                        None => base.body_gain,
+                    },
+                    mid_lo_hz: match c.mid_lo_hz {
+                        Some(v) => within("cabinet.midLoHz", v, 50.0, 8000.0)?,
+                        None => base.mid_lo_hz,
+                    },
+                    mid_hi_hz: match c.mid_hi_hz {
+                        Some(v) => within("cabinet.midHiHz", v, 100.0, 12000.0)?,
+                        None => base.mid_hi_hz,
+                    },
+                    mid_gain: match c.mid_gain {
+                        Some(v) => within("cabinet.midGain", v, -2.0, 2.0)?,
+                        None => base.mid_gain,
+                    },
+                    pres_lo_hz: match c.pres_lo_hz {
+                        Some(v) => within("cabinet.presLoHz", v, 200.0, 12000.0)?,
+                        None => base.pres_lo_hz,
+                    },
+                    pres_hi_hz: match c.pres_hi_hz {
+                        Some(v) => within("cabinet.presHiHz", v, 400.0, 18000.0)?,
+                        None => base.pres_hi_hz,
+                    },
+                    pres_gain: match c.pres_gain {
+                        Some(v) => within("cabinet.presGain", v, -2.0, 2.0)?,
+                        None => base.pres_gain,
+                    },
+                };
+                if curve.hp_hz >= curve.lp_hz {
+                    return Err("cabinet.hpHz must be less than cabinet.lpHz".into());
+                }
+                if curve.mid_lo_hz >= curve.mid_hi_hz {
+                    return Err("cabinet.midLoHz must be less than cabinet.midHiHz".into());
+                }
+                if curve.pres_lo_hz >= curve.pres_hi_hz {
+                    return Err("cabinet.presLoHz must be less than cabinet.presHiHz".into());
+                }
+                curve
+            }
+        };
+    }
+    if let Some(tr) = d.tremolo {
+        if let Some(shape) = tr.shape {
+            m.tremolo_shape = match shape.as_str() {
+                "optical-suitcase" => TremoloShape::OpticalSuitcase,
+                "optical-reed" => TremoloShape::OpticalReed,
+                "sine" => TremoloShape::Sine,
+                "triangle" => TremoloShape::Triangle,
+                "square" => TremoloShape::Square,
+                _ => return Err(format!("tremolo.shape is {shape:?}, not \"optical-suitcase\", \"optical-reed\", \"sine\", \"triangle\" or \"square\"")),
+            };
+        }
+        m.tremolo_stereo = tr.stereo;
+    }
+    if let Some(c) = d.clavinet {
+        if let Some(pickup) = c.pickup {
+            m.clavinet.pickup = match pickup.as_str() {
+                "CB" => ClavinetPickup::Cb,
+                "CA" => ClavinetPickup::Ca,
+                "DB" => ClavinetPickup::Db,
+                "DA" => ClavinetPickup::Da,
+                _ => return Err(format!("clavinet.pickup is {pickup:?}, not \"CB\", \"CA\", \"DB\" or \"DA\"")),
+            };
+        }
+        if let Some(r) = c.rocker {
+            if let Some(v) = r.brilliant {
+                m.clavinet.rocker.brilliant = v;
+            }
+            if let Some(v) = r.treble {
+                m.clavinet.rocker.treble = v;
+            }
+            if let Some(v) = r.medium {
+                m.clavinet.rocker.medium = v;
+            }
+            if let Some(v) = r.soft {
+                m.clavinet.rocker.soft = v;
+            }
+        }
+        if let Some(mute) = c.mute {
+            m.clavinet.mute = within("clavinet.mute", mute, 0.0, 1.0)?;
+        }
+    }
+    let voicing = if let Some(entries) = d.voicing {
+        let mut table = Box::new([KeyVoicing::NEUTRAL; 128]);
+        let mut seen = [false; 128];
+        for entry in entries {
+            if entry.key > 127 {
+                return Err(format!("voicing.key is {}: 0 to 127", entry.key));
+            }
+            let idx = usize::from(entry.key);
+            if seen[idx] {
+                return Err(format!("voicing has duplicate key {}", entry.key));
+            }
+            seen[idx] = true;
+            table[idx] = KeyVoicing {
+                tune_cents: match entry.tune {
+                    Some(v) => within("voicing.tune", v, -100.0, 100.0)?,
+                    None => 0.0,
+                },
+                level_db: match entry.level {
+                    Some(v) => within("voicing.level", v, -24.0, 24.0)?,
+                    None => 0.0,
+                },
+                bell_db: match entry.bell {
+                    Some(v) => within("voicing.bell", v, -24.0, 24.0)?,
+                    None => 0.0,
+                },
+                bark_db: match entry.bark {
+                    Some(v) => within("voicing.bark", v, -24.0, 24.0)?,
+                    None => 0.0,
+                },
+            };
+        }
+        Some(table)
+    } else {
+        None
+    };
+    Ok(ParsedItem { id: d.info.id, source, model: m, notes, voicing })
 }
 
 /// A document's id and model (kept for compatibility with Milestone 1 callers/tests).
@@ -281,11 +553,11 @@ pub fn load(path: &Path, id: &str, resolver: &dyn SampleResolver) -> Result<(Loa
         return Err(fail(format!("its id is {}, not {id}", parsed.id)));
     }
     let Some(notes) = &parsed.notes else {
-        return Ok((LoadedModel::modeled(parsed.model), Vec::new()));
+        return Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: None, voicing: parsed.voicing }, Vec::new()));
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let (bank, deps) = load_samples(notes, dir, resolver).map_err(fail)?;
-    Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: Some(bank) }, deps))
+    Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: Some(bank), voicing: parsed.voicing }, deps))
 }
 
 fn scan_local_packs(dir: &Path) -> HashMap<[u8; 32], Found> {

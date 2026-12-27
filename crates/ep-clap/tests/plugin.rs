@@ -161,7 +161,20 @@ fn the_parameters_are_permanent() {
         (17, "Tremolo Mode", 0.0, 1.0, 1.0),
     ];
     assert_eq!(&now[..first.len()], first);
-    assert_eq!(&now[first.len()..], [(18, "Pitch Bend Range", 0.0, 24.0, 2.0)]);
+    assert_eq!(
+        &now[first.len()..],
+        [
+            (18, "Pitch Bend Range", 0.0, 24.0, 2.0),
+            (19, "Clavinet Pickup", 0.0, 3.0, 0.0),
+            (20, "Mute Bar", 0.0, 1.0, 0.0),
+            (21, "Rocker Brilliant", 0.0, 1.0, 0.0),
+            (22, "Rocker Treble", 0.0, 1.0, 0.0),
+            (23, "Rocker Medium", 0.0, 1.0, 0.0),
+            (24, "Rocker Soft", 0.0, 1.0, 0.0),
+            (25, "Cabinet", 0.0, 5.0, 0.0),
+            (26, "Tremolo Shape", 0.0, 5.0, 0.0),
+        ]
+    );
     assert_eq!(Ep::PARAMS[0].labels, ["Tine", "Reed", "Clavinet"]);
 }
 
@@ -518,6 +531,17 @@ fn a_refused_item_changes_nothing() {
         ("reach", json!(1e30), "reach"),
         ("damper", json!("long"), "invalid type"),
         ("strings", json!(3), "unknown field"),
+        ("cabinet", json!("marshall"), "cabinet is"),
+        ("cabinet", json!({ "hpHz": 800.0, "lpHz": 600.0 }), "hpHz must be less"),
+        ("cabinet", json!({ "midLoHz": 2000.0, "midHiHz": 1000.0 }), "midLoHz must be less"),
+        ("cabinet", json!({ "presLoHz": 5000.0, "presHiHz": 2000.0 }), "presLoHz must be less"),
+        ("cabinet", json!({ "bodyGain": 5.0 }), "cabinet.bodyGain"),
+        ("tremolo", json!({ "shape": "saw" }), "tremolo.shape"),
+        ("clavinet", json!({ "pickup": "XY" }), "clavinet.pickup"),
+        ("clavinet", json!({ "mute": 1.5 }), "clavinet.mute"),
+        ("attack", json!({ "clickLoHz": 3000, "clickHiHz": 1000 }), "clickLoHz must be less"),
+        ("voicing", json!([{ "key": 60, "tune": 5.0 }, { "key": 60, "level": 1.0 }]), "duplicate key"),
+        ("voicing", json!([{ "key": 128 }]), "voicing.key"),
     ] {
         let mut d = document("bad", 0);
         d[field] = value;
@@ -586,6 +610,41 @@ fn the_documented_model_loads() {
     let text = read("docs/models.md");
     let example = text.split("```json").nth(1).unwrap().split("```").next().unwrap();
     item::parse(example).unwrap();
+}
+
+#[test]
+fn custom_cabinet_curve_json_and_clap_overrides_work() {
+    // Valid custom numeric CabinetCurve JSON parses with exact values.
+    let mut d = document("custom-cab", 0);
+    d["cabinet"] = json!({
+        "hpHz": 70.0,
+        "lpHz": 6400.0,
+        "bodyHz": 140.0,
+        "bodyGain": 0.3,
+        "midLoHz": 320.0,
+        "midHiHz": 900.0,
+        "midGain": -0.2,
+        "presLoHz": 1800.0,
+        "presHiHz": 4500.0,
+        "presGain": 0.25
+    });
+    let parsed = item::parse_item(&d.to_string()).unwrap();
+    assert!(parsed.model.cabinet.enabled);
+    assert_eq!(parsed.model.cabinet.hp_hz, 70.0);
+    assert_eq!(parsed.model.cabinet.lp_hz, 6400.0);
+    assert_eq!(parsed.model.cabinet.pres_gain, 0.25);
+
+    // CLAP param 25 (Cabinet = Direct) and param 26 (Tremolo Shape = Square) override model defaults.
+    let mut h_model = harness();
+    let default_audio = play(&mut h_model, &[param(15, 0.8), note()], 40);
+
+    let mut h_direct = harness();
+    let direct_audio = play(&mut h_direct, &[param(15, 0.8), param(25, 1.0), note()], 40);
+    assert_ne!(direct_audio, default_audio);
+
+    let mut h_sq = harness();
+    let sq_audio = play(&mut h_sq, &[param(15, 0.8), param(26, 5.0), note()], 40);
+    assert_ne!(sq_audio, default_audio);
 }
 
 /// Every saved test state under `tests/states/<version>/*.state` opens cleanly, round-trips through

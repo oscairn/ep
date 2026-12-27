@@ -7,7 +7,7 @@ pub mod item;
 
 pub use choice::PICKER;
 use choice::{Item, Shared};
-use oscairn_ep_core::{Engine, Kind, Settings, MAX_POLYPHONY};
+use oscairn_ep_core::{Cabinet, ClavinetPickup, ClavinetRocker, Engine, Kind, Settings, TremoloShape, MAX_POLYPHONY};
 use oscairn_plugin::clap_sys::entry::clap_plugin_entry;
 use oscairn_plugin::clap_sys::events::{CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VOLUME};
 use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
@@ -45,6 +45,31 @@ struct SavedChoice {
     sha256: String,
 }
 
+const CABINET_LABELS: [&str; 6] = ["Model", "Direct", "Suitcase 4x10", "Twin", "Wurli 200A", "Clavinet D6"];
+const TREMOLO_SHAPE_LABELS: [&str; 6] = ["Model", "Suitcase Optical", "Reed Optical", "Sine", "Triangle", "Square"];
+
+fn cabinet_param(v: f32) -> Option<Cabinet> {
+    match (v.max(0.0) as usize).min(5) {
+        0 => None,
+        1 => Some(Cabinet::Direct),
+        2 => Some(Cabinet::Suitcase4x10),
+        3 => Some(Cabinet::Twin),
+        4 => Some(Cabinet::Wurli200a),
+        _ => Some(Cabinet::ClavinetD6),
+    }
+}
+
+fn tremolo_shape_param(v: f32) -> Option<TremoloShape> {
+    match (v.max(0.0) as usize).min(5) {
+        0 => None,
+        1 => Some(TremoloShape::OpticalSuitcase),
+        2 => Some(TremoloShape::OpticalReed),
+        3 => Some(TremoloShape::Sine),
+        4 => Some(TremoloShape::Triangle),
+        _ => Some(TremoloShape::Square),
+    }
+}
+
 fn settings(params: &Params) -> Settings {
     let p = |id| params.get(id) as f32;
     Settings {
@@ -66,6 +91,11 @@ fn settings(params: &Params) -> Settings {
         tremolo_rate: p(16),
         tremolo_stereo: p(17) >= 0.5,
         pitch_bend_range: p(18),
+        clavinet_pickup: ClavinetPickup::from_value(p(19)),
+        clavinet_mute: p(20),
+        clavinet_rocker: ClavinetRocker { brilliant: p(21) >= 0.5, treble: p(22) >= 0.5, medium: p(23) >= 0.5, soft: p(24) >= 0.5 },
+        cabinet: cabinet_param(p(25)),
+        tremolo_shape: tremolo_shape_param(p(26)),
     }
 }
 
@@ -124,6 +154,14 @@ impl Plugin for Ep {
         Param::new(16, "Tremolo Rate", 0.1, 12.0, 5.0).unit("Hz").module("Tremolo").priority(15),
         Param::new(17, "Tremolo Mode", 0.0, 1.0, 1.0).labels(&["Mono", "Stereo"]).module("Tremolo").priority(16),
         Param::new(18, "Pitch Bend Range", 0.0, 24.0, 2.0).stepped().unit("st").module("Tone").priority(18),
+        Param::new(19, "Clavinet Pickup", 0.0, 3.0, 0.0).labels(&ClavinetPickup::NAMES).module("Pickup").priority(19),
+        Param::new(20, "Mute Bar", 0.0, 1.0, 0.0).module("Damper").priority(20),
+        Param::new(21, "Rocker Brilliant", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(21),
+        Param::new(22, "Rocker Treble", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(22),
+        Param::new(23, "Rocker Medium", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(23),
+        Param::new(24, "Rocker Soft", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(24),
+        Param::new(25, "Cabinet", 0.0, 5.0, 0.0).labels(&CABINET_LABELS).module("Preamp").priority(25),
+        Param::new(26, "Tremolo Shape", 0.0, 5.0, 0.0).labels(&TREMOLO_SHAPE_LABELS).module("Tremolo").priority(26),
     ];
     const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
     const NOTE_INPUTS: &'static [NotePort] = &[NotePort::CLAP_AND_MIDI];

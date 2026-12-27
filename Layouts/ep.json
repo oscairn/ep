@@ -169,6 +169,19 @@
       "w": 4,
       "h": 2
      }
+    },
+    {
+     "element": "list",
+     "label": "Clavinet Pickup",
+     "parameter": {
+      "id": 19
+     },
+     "place": {
+      "x": 8,
+      "y": 0,
+      "w": 8,
+      "h": 1
+     }
     }
    ]
   },
@@ -197,6 +210,19 @@
      },
      "place": {
       "x": 4,
+      "y": 0,
+      "w": 4,
+      "h": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Mute Bar",
+     "parameter": {
+      "id": 20
+     },
+     "place": {
+      "x": 8,
       "y": 0,
       "w": 4,
       "h": 2
@@ -282,6 +308,84 @@
      "place": {
       "x": 8,
       "y": 2,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Tremolo Shape",
+     "parameter": {
+      "id": 26
+     },
+     "place": {
+      "x": 8,
+      "y": 3,
+      "w": 8,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Rocker Brilliant",
+     "parameter": {
+      "id": 21
+     },
+     "place": {
+      "x": 0,
+      "y": 4,
+      "w": 4,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Rocker Treble",
+     "parameter": {
+      "id": 22
+     },
+     "place": {
+      "x": 4,
+      "y": 4,
+      "w": 4,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Rocker Medium",
+     "parameter": {
+      "id": 23
+     },
+     "place": {
+      "x": 8,
+      "y": 4,
+      "w": 4,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Rocker Soft",
+     "parameter": {
+      "id": 24
+     },
+     "place": {
+      "x": 12,
+      "y": 4,
+      "w": 4,
+      "h": 1
+     }
+    },
+    {
+     "element": "list",
+     "label": "Cabinet",
+     "parameter": {
+      "id": 25
+     },
+     "place": {
+      "x": 0,
+      "y": 5,
       "w": 8,
       "h": 1
      }

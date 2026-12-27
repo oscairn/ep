@@ -5,7 +5,7 @@
 //! velocity. The hammer adds to the velocity over its contact time, so a strike starts smoothly and a repeated one
 //! meets the part as it is then moving. The pickup is read at twice the sample rate.
 
-use crate::model::{Kind, Model, MODES};
+use crate::model::{clavinet_comb, ClavinetPickup, KeyVoicing, Kind, Model, MODES};
 use crate::sampled::{SampleBank, SamplePlay, SourceKind};
 use crate::{Note, CHUNK};
 use core::f32::consts::{LN_10, PI};
@@ -76,6 +76,9 @@ pub struct Voice {
     pitch: f32,
     /// Current per-note linear gain.
     volume: f32,
+    /// Player-perspective stereo pan gains (centered at Middle C so C4 sums identically on L and R).
+    pan_l: f32,
+    pan_r: f32,
     /// The hammer's push, a half sine: its last two samples, the factor to the next, and the samples left.
     push: [f32; 2],
     push_step: f32,
@@ -119,6 +122,8 @@ impl Voice {
         groups: 0,
         pitch: 0.0,
         volume: 1.0,
+        pan_l: 1.0,
+        pan_r: 1.0,
         push: [0.0; 2],
         push_step: 0.0,
         push_left: 0,
@@ -138,34 +143,94 @@ impl Voice {
 
     /// A new note, still at rest: `strike` sets it moving.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(&mut self, note: Note, stamp: u32, model: &Model, source: SourceKind, bank: Option<&SampleBank>, s: Strike, pitch_semitones: f32, rate: f32) {
+    pub fn start(
+        &mut self,
+        note: Note,
+        stamp: u32,
+        model: &Model,
+        source: SourceKind,
+        bank: Option<&SampleBank>,
+        voicing: KeyVoicing,
+        clavinet_pickup: ClavinetPickup,
+        clavinet_mute: f32,
+        s: Strike,
+        pitch_semitones: f32,
+        rate: f32,
+    ) {
         *self = Voice { note, stamp, state: State::Sounding, held: true, use_modeled: source != SourceKind::Sampled, ..Voice::FREE };
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
         self.pitch = pitch_semitones;
+        // Player-perspective stereo spread: gentle bass-left to treble-right (±21%), centered at Middle C (60)
+        // so single Middle C notes stay identical on L/R and mono sum is always exact unity.
+        let pan = ((f32::from(note.key) - 60.0) / 36.0).clamp(-1.0, 1.0) * 0.21;
+        self.pan_l = 1.0 - pan;
+        self.pan_r = 1.0 + pan;
+
         if self.use_modeled {
-            let hz = frequency(note.key);
-            // The decay time falls evenly in octaves from the lowest key to the highest.
-            let place = ((f32::from(note.key) - 21.0) / 87.0).clamp(0.0, 1.0);
-            let decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
+            // Deterministic per-key physical micro-variations + optional per-key voicing table offsets.
+            let detune_cents = match model.kind {
+                Kind::Tine => 0.65,
+                Kind::Reed => 0.80,
+                Kind::Clavinet => 0.50,
+            } * key_var(note.key, 1)
+                + voicing.tune_cents;
+            let level_scale = if voicing.level_db == 0.0 { 1.0 } else { powf(10.0, voicing.level_db / 20.0) };
+            let bell_voicing = if voicing.bell_db == 0.0 { 1.0 } else { powf(10.0, voicing.bell_db / 20.0) };
+            let bark_voicing = if voicing.bark_db == 0.0 { 1.0 } else { powf(10.0, voicing.bark_db / 20.0) };
+            let reach_var = (1.0 + 0.045 * key_var(note.key, 2)) * bark_voicing;
+            let bell_var = (1.0 + 0.04 * key_var(note.key, 3)) * bell_voicing;
+
+            let hz = frequency(note.key) * powf(2.0, detune_cents / 1200.0);
+            let key_f = f32::from(note.key);
+            // The decay time falls evenly in octaves from the lowest key to the highest, with register refinement.
+            let place = ((key_f - 21.0) / 87.0).clamp(0.0, 1.0);
+            let mut decay = model.decay[0] * powf(model.decay[1] / model.decay[0], place) * s.decay;
+            if model.kind == Kind::Tine && key_f > 79.0 {
+                // High treble tines (A5-C7) have crisp, fast crystalline decay.
+                let hi = ((key_f - 79.0) / 17.0).clamp(0.0, 1.0);
+                decay *= 1.0 - 0.24 * hi;
+            }
+            let mute = clavinet_mute.clamp(0.0, 1.0);
+            if mute > 0.0 {
+                // Yarn mute bar engagement shortens string sustain progressively into a staccato funk pluck.
+                decay /= 1.0 + 11.0 * mute * mute;
+            }
             for (i, m) in model.modes.iter().enumerate() {
                 let mhz = hz * m.ratio;
-                if m.level == 0.0 || mhz > 0.45 * rate {
+                let mut mode_level = m.level;
+                if model.kind == Kind::Clavinet && clavinet_pickup != ClavinetPickup::Cb && m.ratio > 1.5 {
+                    let n = libm::roundf(m.ratio).max(1.0);
+                    let cb = clavinet_comb(ClavinetPickup::Cb, n);
+                    let target = clavinet_comb(clavinet_pickup, n);
+                    if fabsf(cb) > 1e-3 {
+                        mode_level *= target / cb;
+                    } else if mode_level == 0.0 {
+                        mode_level = target / n;
+                    }
+                }
+                if mode_level == 0.0 || mhz > 0.45 * rate {
                     continue;
                 }
                 let (g, l) = (i / LANES, i % LANES);
                 self.groups = g + 1;
                 self.mode_hz[g][l] = mhz;
-                self.mode_keep[g][l] = expf(-3.0 * LN_10 / (decay * m.decay * rate));
-                self.gain[g][l] = if m.ratio > 1.5 { m.level * s.bell } else { m.level };
+                let mut mode_decay = decay * m.decay;
+                if mute > 0.0 && m.ratio > 1.5 {
+                    mode_decay /= 1.0 + 1.5 * mute * (m.ratio - 1.0).min(8.0);
+                }
+                self.mode_keep[g][l] = expf(-3.0 * LN_10 / (mode_decay.max(0.002) * rate));
+                let reg_mode = register_mode_gain(model.kind, key_f, m.ratio);
+                self.gain[g][l] = if m.ratio > 1.5 { mode_level * s.bell * bell_var * reg_mode } else { mode_level * reg_mode };
             }
             self.update_modes(pitch_semitones, rate);
             // Low notes swing wider, so they bark sooner while treble stays crystalline.
             let (slope, lo, hi) = match model.kind {
-                Kind::Tine => (0.62, 0.30, 2.1),
-                Kind::Reed => (0.55, 0.35, 2.0),
-                Kind::Clavinet => (0.30, 0.40, 1.8),
+                Kind::Tine => (0.62, 0.30, 2.15),
+                Kind::Reed => (0.56, 0.34, 2.05),
+                Kind::Clavinet => (0.30, 0.40, 1.80),
             };
-            self.reach = model.reach * powf(261.63 / hz, slope).clamp(lo, hi);
+            let reg_reach = register_reach_scale(model.kind, key_f);
+            self.reach = model.reach * powf(261.63 / hz, slope).clamp(lo, hi) * reg_reach * reach_var;
             self.offset = model.offset;
             if model.corner > 0.0 {
                 self.leak = expf(-PI * model.corner / rate);
@@ -174,25 +239,27 @@ impl Voice {
                 // The change of flux grows with frequency; the coil and preamp of a real one level it, as this does.
                 self.scale = rate / (PI * hz);
             }
-            self.scale *= model.level;
+            self.scale *= model.level * level_scale;
         }
         if source != SourceKind::Modeled {
             if let Some(bank) = bank {
-                self.sample.trigger(note.key, s.velocity, s.decay, bank, rate);
+                self.sample.trigger(note.key, s.velocity, s.decay, voicing, bank, rate);
                 self.swing = self.swing.max(self.sample.level());
             }
         }
     }
 
     /// The hammer hits, whether the part rests or moves.
-    pub fn strike(&mut self, model: &Model, source: SourceKind, bank: Option<&SampleBank>, s: Strike, rate: f32) {
+    pub fn strike(&mut self, model: &Model, source: SourceKind, bank: Option<&SampleBank>, voicing: KeyVoicing, s: Strike, rate: f32) {
         if self.use_modeled {
             let hz = frequency(self.note.key);
+            let key_f = f32::from(self.note.key);
             // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
             // than 0.7 of a period, where the push would begin to cancel the note itself.
             let vel_exp = if model.kind == Kind::Tine { -0.62 } else { -0.38 };
             let soft = powf(4.0, 0.5 - s.hardness) * powf(s.velocity.max(0.01), vel_exp);
-            let contact = (model.contact * 1e-3 * soft * powf(261.63 / hz, 0.75)).min(0.7 / hz);
+            let zone_contact = register_contact_scale(model.kind, key_f);
+            let contact = (model.contact * 1e-3 * soft * zone_contact * powf(261.63 / hz, 0.75)).min(0.7 / hz);
             let n = ((contact * rate) as usize).max(2);
             let step = PI / n as f32;
             // The first mode's answer to a half sine of n samples and area 1, so the level does not follow the contact time.
@@ -208,7 +275,7 @@ impl Voice {
         }
         if source != SourceKind::Modeled {
             if let Some(bank) = bank {
-                self.sample.trigger(self.note.key, s.velocity, s.decay, bank, rate);
+                self.sample.trigger(self.note.key, s.velocity, s.decay, voicing, bank, rate);
                 self.swing = self.swing.max(self.sample.level());
             }
         }
@@ -305,8 +372,8 @@ impl Voice {
         }
     }
 
-    /// Adds the samples, then the whole voice to `bus`, two values a frame. True once it has ended.
-    fn finish(&mut self, x: &mut [f32], bus: &mut [f32], bank: Option<&SampleBank>) -> bool {
+    /// Adds the samples, then the whole voice panned into `bus_l` / `bus_r`, two values a frame. True once ended.
+    fn finish(&mut self, x: &mut [f32], bus_l: &mut [f32], bus_r: &mut [f32], bank: Option<&SampleBank>) -> bool {
         if self.sample.active {
             if let Some(bank) = bank {
                 let half_damper = if self.damper == 0.0 { 1.0 } else { expf(-0.5 * self.damp_rate * self.damper) };
@@ -317,19 +384,24 @@ impl Voice {
         }
         let vol_from = self.volume;
         let vol_to = self.volume_target;
-        let frames = (bus.len() / 2) as f32;
+        let frames = (bus_l.len() / 2) as f32;
         if self.fade_step == 0.0 && vol_from == vol_to {
             // The ramp below with both steps 0, the same to the bit: the usual case, and one that vectorizes.
             let gain = self.fade.max(0.0) * vol_from;
-            for (out, &y) in bus.iter_mut().zip(x.iter()) {
-                *out += y * gain;
+            let (gl, gr) = (gain * self.pan_l, gain * self.pan_r);
+            for ((out_l, out_r), &y) in bus_l.iter_mut().zip(bus_r.iter_mut()).zip(x.iter()) {
+                *out_l += y * gl;
+                *out_r += y * gr;
             }
         } else {
             let vol_step = if frames > 0.0 { (vol_to - vol_from) / frames } else { 0.0 };
-            for (i, (out, &y)) in bus.iter_mut().zip(x.iter()).enumerate() {
+            let (pl, pr) = (self.pan_l, self.pan_r);
+            for (i, ((out_l, out_r), &y)) in bus_l.iter_mut().zip(bus_r.iter_mut()).zip(x.iter()).enumerate() {
                 let t = 0.5 * i as f32;
                 let gain = (self.fade - self.fade_step * t).max(0.0) * (vol_from + vol_step * t);
-                *out += y * gain;
+                let yg = y * gain;
+                *out_l += yg * pl;
+                *out_r += yg * pr;
             }
         }
         self.volume = vol_to;
@@ -447,34 +519,44 @@ pub struct Batch {
 impl Batch {
     pub const EMPTY: Batch = Batch { at: [0; LANES], x: [[0.0; 2 * CHUNK]; LANES], count: 0 };
 
-    /// Adds voice `i` to `bus`, now or with the voices after it; `ended` is given each one that is over.
-    pub fn render(&mut self, voices: &mut [Voice], i: usize, bus: &mut [f32], pickup: Pickup, bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
+    /// Adds voice `i` to `bus_l`/`bus_r`, now or with the voices after it; `ended` is given each one that is over.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        voices: &mut [Voice],
+        i: usize,
+        bus_l: &mut [f32],
+        bus_r: &mut [f32],
+        pickup: Pickup,
+        bank: Option<&SampleBank>,
+        ended: &mut impl FnMut(&mut Voice),
+    ) {
         if !(voices[i].use_modeled && voices[i].leak > 0.0) {
-            self.flush(voices, bus, bank, ended);
+            self.flush(voices, bus_l, bus_r, bank, ended);
             let mut x = [0.0f32; 2 * CHUNK];
-            let x = &mut x[..bus.len()];
+            let x = &mut x[..bus_l.len()];
             let v = &mut voices[i];
             v.sound(x, pickup);
-            if v.finish(x, bus, bank) {
+            if v.finish(x, bus_l, bus_r, bank) {
                 ended(v);
             }
             return;
         }
         // Modeled, so `sound` writes every value.
-        voices[i].sound(&mut self.x[self.count][..bus.len()], pickup);
+        voices[i].sound(&mut self.x[self.count][..bus_l.len()], pickup);
         self.at[self.count] = i;
         self.count += 1;
         if self.count == LANES {
-            self.flush(voices, bus, bank, ended);
+            self.flush(voices, bus_l, bus_r, bank, ended);
         }
     }
 
     /// Finishes the voices waiting. A lane with no voice runs with nothing to keep, and is not read.
-    pub fn flush(&mut self, voices: &mut [Voice], bus: &mut [f32], bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
+    pub fn flush(&mut self, voices: &mut [Voice], bus_l: &mut [f32], bus_r: &mut [f32], bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
         if self.count == 0 {
             return;
         }
-        let n = bus.len();
+        let n = bus_l.len();
         let (mut heard, mut leak) = ([0.0f32; LANES], [0.0f32; LANES]);
         for k in 0..self.count {
             (heard[k], leak[k]) = (voices[self.at[k]].heard, voices[self.at[k]].leak);
@@ -488,7 +570,7 @@ impl Batch {
         for k in 0..self.count {
             let v = &mut voices[self.at[k]];
             v.heard = heard[k];
-            if v.finish(&mut self.x[k][..n], bus, bank) {
+            if v.finish(&mut self.x[k][..n], bus_l, bus_r, bank) {
                 ended(v);
             }
         }
@@ -524,6 +606,121 @@ impl Coefficients {
             (r0, i0) = (r1, i1);
         }
         (*re, *im) = (r0, i0);
+    }
+}
+
+/// Deterministic per-key micro-variation in [-1.0, 1.0], with zero RNG state or drift.
+fn key_var(key: i16, salt: u32) -> f32 {
+    let mut h = (key as u32).wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    (h as i32 as f32) * (1.0 / 2_147_483_648.0)
+}
+
+/// Register-dependent hammer contact-time scaling: models graduated neoprene hardness zones across a tine keyboard
+/// (softer bass tips -> harder treble tips) and reed/tangent register response.
+fn register_contact_scale(kind: Kind, key_f: f32) -> f32 {
+    match kind {
+        // 5 graduated neoprene durometer zones across C2 (36) to C7 (96): longer warm contact in bass, crisp in treble.
+        Kind::Tine => {
+            let reg = ((key_f - 36.0) / 60.0).clamp(0.0, 1.0);
+            1.14 - 0.34 * reg
+        }
+        // Tapered reed hammer graduation: slightly fuller low-mid strike, nimble upper register.
+        Kind::Reed => {
+            let reg = ((key_f - 36.0) / 54.0).clamp(0.0, 1.0);
+            1.08 - 0.18 * reg
+        }
+        Kind::Clavinet => 1.0,
+    }
+}
+
+/// Register-dependent pickup reach scaling for authentic low-mid bark and clean crystalline treble.
+fn register_reach_scale(kind: Kind, key_f: f32) -> f32 {
+    match kind {
+        Kind::Tine => {
+            // Bass/low-mid (C2-E4): richer magnetic bark on hard strikes; high treble (A5-C7): pure crystalline chime.
+            if key_f < 64.0 {
+                let lo = ((64.0 - key_f) / 28.0).clamp(0.0, 1.0);
+                1.0 + 0.12 * lo
+            } else if key_f > 79.0 {
+                let hi = ((key_f - 79.0) / 17.0).clamp(0.0, 1.0);
+                1.0 - 0.18 * hi
+            } else {
+                1.0
+            }
+        }
+        Kind::Reed => {
+            // Low-mids dig into aggressive electrostatic H2/H3/H4 bark; upper register sings sweetly.
+            if key_f < 64.0 {
+                let lo = ((64.0 - key_f) / 24.0).clamp(0.0, 1.0);
+                1.0 + 0.10 * lo
+            } else if key_f > 72.0 {
+                let hi = ((key_f - 72.0) / 24.0).clamp(0.0, 1.0);
+                1.0 - 0.22 * hi
+            } else {
+                1.0
+            }
+        }
+        Kind::Clavinet => 1.0,
+    }
+}
+
+/// Register-dependent overtone voicing: brings out the singing mid-register bell and tames harsh metallic treble ring.
+fn register_mode_gain(kind: Kind, key_f: f32, ratio: f32) -> f32 {
+    if ratio <= 1.5 {
+        return 1.0;
+    }
+    match kind {
+        Kind::Tine => {
+            if key_f < 60.0 {
+                // Bass/low-mid: warm fundamental, gently tamed extreme inharmonics.
+                if ratio > 10.0 {
+                    0.72
+                } else {
+                    0.92
+                }
+            } else if key_f <= 79.0 {
+                // Mid/upper-mid (C4-G5): classic singing bell chime.
+                let bell_peak = 1.0 - fabsf((key_f - 71.0) / 10.0).min(1.0);
+                if ratio < 10.0 {
+                    1.0 + 0.18 * bell_peak
+                } else {
+                    0.85
+                }
+            } else {
+                // High treble (G#5-C7): crystalline bell with zero harsh metallic ring.
+                let hi = ((key_f - 79.0) / 17.0).clamp(0.0, 1.0);
+                if ratio > 10.0 {
+                    1.0 - 0.75 * hi
+                } else {
+                    1.0 - 0.28 * hi
+                }
+            }
+        }
+        Kind::Reed => {
+            if key_f > 67.0 {
+                let hi = ((key_f - 67.0) / 24.0).clamp(0.0, 1.0);
+                if ratio > 10.0 {
+                    1.0 - 0.65 * hi
+                } else {
+                    1.0 - 0.25 * hi
+                }
+            } else {
+                1.0
+            }
+        }
+        Kind::Clavinet => {
+            if key_f > 72.0 && ratio > 8.0 {
+                let hi = ((key_f - 72.0) / 24.0).clamp(0.0, 1.0);
+                1.0 - 0.45 * hi
+            } else {
+                1.0
+            }
+        }
     }
 }
 
