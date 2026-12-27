@@ -7,7 +7,7 @@ pub mod item;
 
 pub use choice::PICKER;
 use choice::{Item, Shared};
-use oscairn_ep_core::{Engine, Kind, Settings, MAX_POLYPHONY};
+use oscairn_ep_core::{ClavinetPickup, ClavinetRocker, Engine, Kind, Settings, MAX_POLYPHONY};
 use oscairn_plugin::clap_sys::entry::clap_plugin_entry;
 use oscairn_plugin::clap_sys::events::{CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VOLUME};
 use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
@@ -66,6 +66,9 @@ fn settings(params: &Params) -> Settings {
         tremolo_rate: p(16),
         tremolo_stereo: p(17) >= 0.5,
         pitch_bend_range: p(18),
+        clavinet_pickup: ClavinetPickup::from_value(p(19)),
+        clavinet_mute: p(20),
+        clavinet_rocker: ClavinetRocker { brilliant: p(21) >= 0.5, treble: p(22) >= 0.5, medium: p(23) >= 0.5, soft: p(24) >= 0.5 },
     }
 }
 
@@ -124,6 +127,12 @@ impl Plugin for Ep {
         Param::new(16, "Tremolo Rate", 0.1, 12.0, 5.0).unit("Hz").module("Tremolo").priority(15),
         Param::new(17, "Tremolo Mode", 0.0, 1.0, 1.0).labels(&["Mono", "Stereo"]).module("Tremolo").priority(16),
         Param::new(18, "Pitch Bend Range", 0.0, 24.0, 2.0).stepped().unit("st").module("Tone").priority(18),
+        Param::new(19, "Clavinet Pickup", 0.0, 3.0, 0.0).labels(&ClavinetPickup::NAMES).module("Pickup").priority(19),
+        Param::new(20, "Mute Bar", 0.0, 1.0, 0.0).module("Damper").priority(20),
+        Param::new(21, "Rocker Brilliant", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(21),
+        Param::new(22, "Rocker Treble", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(22),
+        Param::new(23, "Rocker Medium", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(23),
+        Param::new(24, "Rocker Soft", 0.0, 1.0, 0.0).labels(&["Off", "On"]).module("Preamp").priority(24),
     ];
     const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
     const NOTE_INPUTS: &'static [NotePort] = &[NotePort::CLAP_AND_MIDI];

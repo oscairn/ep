@@ -24,6 +24,12 @@ built-in model of each Type, **Oscairn**, is compiled in and needs no item.
   "corner": 0.0,
   "damper": 0.15,
   "thump": { "level": 0.04, "hz": 90.0, "decay": 0.08, "noise": 800.0 },
+  "attack": { "thudLevel": 0.016, "thudHz": 190.0, "thudDecay": 0.02, "clickLevel": 0.026, "clickLoHz": 900.0, "clickHiHz": 2200.0, "clickDecay": 0.008 },
+  "cabinet": "suitcase-4x10",
+  "tremolo": { "shape": "optical-suitcase", "stereo": true },
+  "voicing": [
+    { "key": 60, "tune": 0.5, "level": 0.0, "bell": 1.0, "bark": -0.5 }
+  ],
   "level": 0.25
 }
 ```
@@ -33,10 +39,10 @@ The values show the format; they are no real instrument's.
 | Field | Range | What it is |
 | --- | --- | --- |
 | `info.fits.type` | 0, 1, 2 | The Type it is for: Tine, Reed or Clavinet. The picker shows it for that Type only |
-| `source` | `modeled`, `hybrid`, `sampled` | `hybrid` layers `.owf`/`.osp` recordings with the physical modes through the preamp/tremolo/damper; `sampled` plays recordings directly through the preamp/tremolo/damper |
+| `source` | `modeled`, `hybrid`, `sampled` | `modeled` runs physical modes only; `hybrid` layers `.owf`/`.osp` recordings (either short one-shot onset attack residuals or full sustain samples) with the physical modes through the preamp/cabinet/tremolo/damper; `sampled` plays `.owf`/`.osp` recordings directly through the preamp/cabinet/tremolo/damper |
 | `notes.waveform` | 64-hex id or relative `.owf` path | Required for `hybrid` and `sampled`, refused for `modeled`. Maps keys and velocities to `.osp` samples |
 | `notes.level` | 0 to 4 | Optional gain of the sampled layer (default 1.0) |
-| `modes` | 1 to 12 | The vibrating part's modes, the note itself first (`ratio` 1, `level` 1) |
+| `modes` | 1 to 24 | The vibrating part's modes, the note itself first (`ratio` 1, `level` 1) |
 | `modes[].ratio` | 0.1 to 200 | The mode's frequency over the note's |
 | `modes[].level` | -4 to 4 | How far an ideal impulse moves it, over the first mode |
 | `modes[].decay` | 0.001 to 4 | Its decay time over the note's |
@@ -46,7 +52,12 @@ The values show the format; they are no real instrument's.
 | `offset` | 0 to 4 | Where the part rests beside the pickup's axis, in pickup widths; near 0 the octave takes over |
 | `corner` | 0 to 5000 | 0: a magnetic pickup. Else an electrostatic one and its low cut, Hz |
 | `damper` | 0.01 to 5 | The damped decay time to -60 dB, seconds |
-| `thump` | | The damper landing: its `level` (0 to 1), pitch `hz` (20 to 2000), `decay` (0.005 to 1 s) and the felt's high cut `noise` (20 to 10000 Hz) |
+| `thump` | | Key-off damper landing: `level` (0 to 1), pitch `hz` (20 to 2000), `decay` (0.005 to 1 s) and felt high cut `noise` (20 to 10000 Hz) |
+| `attack` | | Key-on mechanical impact (all sub-fields optional): `thudLevel` (0 to 1), `thudHz` (20 to 2000), `thudDecay` (0.002 to 0.5 s), `clickLevel` (0 to 1), `clickLoHz` (50 to 12000), `clickHiHz` (100 to 18000, > `clickLoHz`), `clickDecay` (0.001 to 0.2 s) |
+| `cabinet` | `suitcase-4x10`, `twin`, `wurli-200a`, `clavinet-d6`, `direct` | Preamp/speaker cabinet voicing profile (defaults to the Type's built-in cabinet) |
+| `tremolo` | | Tremolo configuration: `shape` (`optical-suitcase`, `optical-reed`, `sine`, `triangle`, `square`) and optional `stereo` (`true` for stereo autopan, `false` for mono tremolo) |
+| `clavinet` | | Clavinet D6 hardware defaults: `pickup` (`CB`, `CA`, `DB`, `DA`), `rocker` (`brilliant`, `treble`, `medium`, `soft` booleans), and `mute` (0 to 1 yarn mute bar damping) |
+| `voicing` | array of `{ key, tune?, level?, bell?, bark? }` | Optional per-key voicing table: unique MIDI `key` (0 to 127), `tune` (-100 to 100 cents), `level` (-24 to 24 dB), `bell` (-24 to 24 dB), `bark` (-24 to 24 dB) |
 | `level` | 0 to 4 | The gain of all its notes |
 
 Every field after `source` may be left out and is then the built-in model's of that Type. An unknown field, a value out

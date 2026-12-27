@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Sampled waveform playback for `"sampled"` and `"hybrid"` electric piano models.
 
-use crate::model::Model;
+use crate::model::{KeyVoicing, Model};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use oscairn_sample_playback::view::GUARD_PRE;
 use oscairn_sample_playback::SampleView;
@@ -97,21 +98,26 @@ impl SampleBank {
     }
 }
 
-/// A model ready for [`crate::Engine`]: physical parameters, backend kind, and optional sample bank.
+/// A model ready for [`crate::Engine`]: physical parameters, backend kind, optional sample bank, and optional per-key voicing.
 #[derive(Clone)]
 pub struct LoadedModel {
     pub model: Model,
     pub source: SourceKind,
     pub samples: Option<SampleBank>,
+    pub voicing: Option<Box<[KeyVoicing; 128]>>,
 }
 
 impl LoadedModel {
     pub fn modeled(model: Model) -> LoadedModel {
-        LoadedModel { model, source: SourceKind::Modeled, samples: None }
+        LoadedModel { model, source: SourceKind::Modeled, samples: None, voicing: None }
     }
 
     pub fn sample_bytes(&self) -> u64 {
         self.samples.as_ref().map_or(0, SampleBank::bytes)
+    }
+
+    pub fn key_voicing(&self, key: i16) -> KeyVoicing {
+        self.voicing.as_deref().and_then(|table| table.get(usize::try_from(key).ok()?)).copied().unwrap_or(KeyVoicing::NEUTRAL)
     }
 }
 
@@ -150,7 +156,7 @@ impl SamplePlay {
         half_decay: 1.0,
     };
 
-    pub fn trigger(&mut self, midi_key: i16, velocity: f32, decay_scale: f32, bank: &SampleBank, rate: f32) {
+    pub fn trigger(&mut self, midi_key: i16, velocity: f32, decay_scale: f32, voicing: KeyVoicing, bank: &SampleBank, rate: f32) {
         let midi = midi_key.clamp(0, 127) as u8;
         let vel = ((velocity.clamp(0.0, 1.0) * 127.0) + 0.5) as i32;
         let vel = vel.clamp(1, 127) as u8;
@@ -162,13 +168,14 @@ impl SamplePlay {
             *self = Self::INACTIVE;
             return;
         };
-        let semitones = f32::from(midi) - f32::from(region.root) + f32::from(region.transpose) + region.tune_cents * 0.01;
+        let semitones = f32::from(midi) - f32::from(region.root) + f32::from(region.transpose) + (region.tune_cents + voicing.tune_cents) * 0.01;
         let pitch = libm::powf(2.0, semitones / 12.0);
         let base_step = (pitch * view.rate() / rate).clamp(0.01, MAX_STEP);
 
         let vel_norm = (f32::from(vel) / f32::from(region.vel_hi.max(1))).clamp(0.05, 1.0);
         let vel_gain = libm::powf(vel_norm, 1.4);
-        let gain = region.gain * vel_gain * bank.level;
+        let voicing_gain = if voicing.level_db == 0.0 { 1.0 } else { libm::powf(10.0, voicing.level_db / 20.0) };
+        let gain = region.gain * vel_gain * bank.level * voicing_gain;
 
         let half_decay = if decay_scale < 0.999 {
             let t60 = (8.0 * decay_scale).max(0.1);

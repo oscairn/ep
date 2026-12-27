@@ -161,7 +161,18 @@ fn the_parameters_are_permanent() {
         (17, "Tremolo Mode", 0.0, 1.0, 1.0),
     ];
     assert_eq!(&now[..first.len()], first);
-    assert_eq!(&now[first.len()..], [(18, "Pitch Bend Range", 0.0, 24.0, 2.0)]);
+    assert_eq!(
+        &now[first.len()..],
+        [
+            (18, "Pitch Bend Range", 0.0, 24.0, 2.0),
+            (19, "Clavinet Pickup", 0.0, 3.0, 0.0),
+            (20, "Mute Bar", 0.0, 1.0, 0.0),
+            (21, "Rocker Brilliant", 0.0, 1.0, 0.0),
+            (22, "Rocker Treble", 0.0, 1.0, 0.0),
+            (23, "Rocker Medium", 0.0, 1.0, 0.0),
+            (24, "Rocker Soft", 0.0, 1.0, 0.0),
+        ]
+    );
     assert_eq!(Ep::PARAMS[0].labels, ["Tine", "Reed", "Clavinet"]);
 }
 
@@ -518,6 +529,13 @@ fn a_refused_item_changes_nothing() {
         ("reach", json!(1e30), "reach"),
         ("damper", json!("long"), "invalid type"),
         ("strings", json!(3), "unknown field"),
+        ("cabinet", json!("marshall"), "cabinet is"),
+        ("tremolo", json!({ "shape": "saw" }), "tremolo.shape"),
+        ("clavinet", json!({ "pickup": "XY" }), "clavinet.pickup"),
+        ("clavinet", json!({ "mute": 1.5 }), "clavinet.mute"),
+        ("attack", json!({ "clickLoHz": 3000, "clickHiHz": 1000 }), "clickLoHz must be less"),
+        ("voicing", json!([{ "key": 60, "tune": 5.0 }, { "key": 60, "level": 1.0 }]), "duplicate key"),
+        ("voicing", json!([{ "key": 128 }]), "voicing.key"),
     ] {
         let mut d = document("bad", 0);
         d[field] = value;

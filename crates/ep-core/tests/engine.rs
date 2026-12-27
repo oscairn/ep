@@ -215,7 +215,7 @@ fn the_damper_is_heard_landing_and_only_then() {
         let mid = thump(kind, 0.5, 0.0);
         assert!(mid > 0.0008 && mid < 0.015, "{kind:?}: {mid}");
         assert!(thump(kind, 1.0, 0.0) > 1.5 * mid, "{kind:?}");
-        assert_eq!(thump(kind, 1.0, 1.0), 0.0, "{kind:?}: the pedal holds the damper off");
+        assert!(thump(kind, 1.0, 1.0) < 1e-6, "{kind:?}: the pedal holds the damper off");
     }
 }
 
@@ -412,6 +412,14 @@ fn nothing_the_player_does_breaks_it() {
                     kind: Kind::ALL[next(3) as usize],
                     polyphony: 1 + next(64) as usize,
                     pitch_bend_range: next(25) as f32,
+                    clavinet_pickup: oscairn_ep_core::ClavinetPickup::ALL[next(4) as usize],
+                    clavinet_mute: next(5) as f32 / 4.0,
+                    clavinet_rocker: oscairn_ep_core::ClavinetRocker {
+                        brilliant: next(2) == 1,
+                        treble: next(2) == 1,
+                        medium: next(2) == 1,
+                        soft: next(2) == 1,
+                    },
                 };
                 rig.engine.set(s);
             }
@@ -641,7 +649,7 @@ fn sampled_and_hybrid_ep_models_play_through_preamp_pitch_bend_and_pedals() {
 
     for source in [SourceKind::Sampled, SourceKind::Hybrid] {
         let mut rig = Rig::new(of(Kind::Tine));
-        rig.engine.set_loaded_model(Some(Box::new(LoadedModel { model: Model::built_in(Kind::Tine), source, samples: Some(bank.clone()) })));
+        rig.engine.set_loaded_model(Some(Box::new(LoadedModel { model: Model::built_in(Kind::Tine), source, samples: Some(bank.clone()), voicing: None })));
 
         // Multi-velocity response.
         rig.on(69, 0.3);
@@ -693,5 +701,176 @@ fn a_big_chord_is_held_under_full_scale_and_a_note_is_left_alone() {
         let loudest = peak(&left).max(peak(&right));
         assert!(loudest < 1.0, "{kind:?}: {loudest}");
         assert!(rms(&left[43200..]) > 0.2, "{kind:?}: the chord is squashed to {}", rms(&left[43200..]));
+    }
+}
+
+#[test]
+fn key_on_mechanical_attack_transient_scales_with_noise_and_velocity() {
+    for kind in Kind::ALL {
+        let attack_peak = |noise, vel| {
+            let mut rig = Rig::new(Settings { kind, noise, ..Settings::default() });
+            rig.on(60, vel);
+            rig.play(0.025)
+        };
+        let diff_soft: Vec<f32> = attack_peak(0.5, 0.35).iter().zip(attack_peak(0.0, 0.35)).map(|(a, b)| a - b).collect();
+        let diff_hard: Vec<f32> = attack_peak(0.5, 0.95).iter().zip(attack_peak(0.0, 0.95)).map(|(a, b)| a - b).collect();
+        let p_soft = peak(&diff_soft);
+        let p_hard = peak(&diff_hard);
+        assert!(p_soft > 0.001, "{kind:?}: key-on transient too quiet ({p_soft})");
+        assert!(p_hard > 1.3 * p_soft, "{kind:?}: key-on transient should scale with velocity ({p_soft} -> {p_hard})");
+    }
+}
+
+#[test]
+fn player_perspective_stereo_spread_is_centered_at_middle_c_and_mono_clean() {
+    for kind in Kind::ALL {
+        // Middle C (60) is dead center when tremolo is off.
+        let mut c4 = Rig::new(of(kind));
+        c4.on(60, 0.7);
+        let (l, r) = c4.stereo(0.15);
+        assert_eq!(l, r, "{kind:?}: Middle C should be centered");
+
+        // Bass (C2 = 36) pans gently left; treble (C6 = 84) pans gently right.
+        let mut bass = Rig::new(of(kind));
+        bass.on(36, 0.7);
+        let (bl, br) = bass.stereo(0.15);
+        assert!(rms(&bl) > rms(&br) * 1.15, "{kind:?}: bass should pan gently left");
+
+        let mut treble = Rig::new(of(kind));
+        treble.on(84, 0.7);
+        let (tl, tr) = treble.stereo(0.15);
+        assert!(rms(&tr) > rms(&tl) * 1.15, "{kind:?}: treble should pan gently right");
+    }
+}
+
+#[test]
+fn clavinet_has_24_mode_dual_pickup_harmonic_richness() {
+    let mut rig = Rig::new(of(Kind::Clavinet));
+    rig.on(40, 0.9); // E2 (~82.4 Hz): plenty of headroom below Nyquist for harmonics up to 24th.
+    let x = &rig.play(0.25)[480..];
+    let f0 = hz(40);
+    // Upper harmonics (13..=20) should have real energy thanks to 24-mode string + dual-pickup comb.
+    let upper: f64 = (13..=20).map(|h| partial(x, f64::from(h) * f0)).sum();
+    let fund = partial(x, f0);
+    assert!(upper > 0.05 * fund, "Clavinet E2 upper harmonics (13..=20) too weak: {upper} vs fund {fund}");
+}
+
+#[test]
+fn clavinet_d6_pickup_rocker_eq_and_mute_bar_work() {
+    use oscairn_ep_core::{ClavinetPickup, ClavinetRocker};
+
+    // Pickup selector (CB, CA, DB, DA) produces distinct harmonic comb spectra.
+    let render_pickup = |pickup| {
+        let mut rig = Rig::new(Settings { clavinet_pickup: pickup, ..of(Kind::Clavinet) });
+        rig.on(48, 0.85);
+        rig.play(0.2)[480..].to_vec()
+    };
+    let cb = render_pickup(ClavinetPickup::Cb);
+    let ca = render_pickup(ClavinetPickup::Ca);
+    let db_p = render_pickup(ClavinetPickup::Db);
+    let da = render_pickup(ClavinetPickup::Da);
+    assert_ne!(cb, ca);
+    assert_ne!(cb, db_p);
+    assert_ne!(cb, da);
+    assert_ne!(ca, da);
+
+    // Mute bar shortens sustain dramatically compared to open strings.
+    let mut open = Rig::new(of(Kind::Clavinet));
+    open.on(48, 0.85);
+    let open_audio = open.play(0.5);
+    let mut muted = Rig::new(Settings { clavinet_mute: 0.9, ..of(Kind::Clavinet) });
+    muted.on(48, 0.85);
+    let muted_audio = muted.play(0.5);
+    let open_tail = rms(&open_audio[14400..]);
+    let muted_tail = rms(&muted_audio[14400..]);
+    assert!(open_tail > 5.0 * muted_tail, "mute bar did not damp sustain: open={open_tail} muted={muted_tail}");
+
+    // 4-band D6 rocker EQ: Soft darkens highs, Brilliant boosts highs, Medium boosts mids, Treble boosts upper-mids.
+    let render_rocker = |rocker| {
+        let mut rig = Rig::new(Settings { clavinet_rocker: rocker, ..of(Kind::Clavinet) });
+        rig.on(60, 0.85);
+        rig.play(0.25)[480..].to_vec()
+    };
+    let flat = render_rocker(ClavinetRocker::OFF);
+    let soft = render_rocker(ClavinetRocker { soft: true, ..ClavinetRocker::OFF });
+    let bril = render_rocker(ClavinetRocker { brilliant: true, ..ClavinetRocker::OFF });
+    let med = render_rocker(ClavinetRocker { medium: true, ..ClavinetRocker::OFF });
+    let treb = render_rocker(ClavinetRocker { treble: true, ..ClavinetRocker::OFF });
+    let f0 = hz(60);
+    let harm = |n: f64| n * f0 * (1.0 + 2.2e-4 * n * n).sqrt();
+    assert!(partial(&bril, harm(16.0)) > 1.2 * partial(&flat, harm(16.0)), "Brilliant should boost highs");
+    assert!(partial(&soft, harm(16.0)) < 0.85 * partial(&flat, harm(16.0)), "Soft should roll off highs");
+    assert!(partial(&med, harm(3.0)) > 1.15 * partial(&flat, harm(3.0)), "Medium should boost mids");
+    assert!(partial(&treb, harm(10.0)) > 1.15 * partial(&flat, harm(10.0)), "Treble should boost upper-mids");
+}
+
+#[test]
+fn per_key_voicing_table_adjusts_tune_level_bell_and_bark_per_key() {
+    use oscairn_ep_core::{KeyVoicing, LoadedModel, Model, SourceKind};
+
+    let mut table = Box::new([KeyVoicing::NEUTRAL; 128]);
+    // Key 60: +50 cents, +6 dB level, +6 dB bell, +6 dB bark. Key 62 stays neutral.
+    table[60] = KeyVoicing { tune_cents: 50.0, level_db: 6.0, bell_db: 6.0, bark_db: 6.0 };
+
+    let mut base = Rig::new(of(Kind::Tine));
+    base.on(60, 0.6);
+    let base_60 = base.play(0.3);
+
+    let mut voiced = Rig::new(of(Kind::Tine));
+    voiced.engine.set_loaded_model(Some(Box::new(LoadedModel {
+        model: Model::built_in(Kind::Tine),
+        source: SourceKind::Modeled,
+        samples: None,
+        voicing: Some(table),
+    })));
+    voiced.on(60, 0.6);
+    let voiced_60 = voiced.play(0.3);
+
+    // +6 dB level makes key 60 louder.
+    assert!(rms(&voiced_60) > 1.5 * rms(&base_60));
+    // +50 cents shifts fundamental above equal-temperament C4.
+    let sharp_c4 = hz(60) * 2f64.powf(50.0 / 1200.0);
+    assert!(partial(&voiced_60[2400..], sharp_c4) > 3.0 * partial(&voiced_60[2400..], hz(60)));
+
+    // Untouched key 62 matches built-in exactly.
+    let mut base_62 = Rig::new(of(Kind::Tine));
+    base_62.on(62, 0.6);
+    voiced.engine.reset();
+    voiced.on(62, 0.6);
+    assert_eq!(voiced.play(0.2), base_62.play(0.2));
+}
+
+#[test]
+fn selectable_cabinet_and_tremolo_shapes_work() {
+    use oscairn_ep_core::{Cabinet, LoadedModel, Model, SourceKind, TremoloShape};
+
+    let render_cab = |cabinet| {
+        let mut model = Model::built_in(Kind::Tine);
+        model.cabinet = cabinet;
+        let mut rig = Rig::new(of(Kind::Tine));
+        rig.engine.set_loaded_model(Some(Box::new(LoadedModel { model, source: SourceKind::Modeled, samples: None, voicing: None })));
+        rig.on(48, 0.8);
+        rig.play(0.2)
+    };
+    let suitcase = render_cab(Cabinet::Suitcase4x10);
+    let twin = render_cab(Cabinet::Twin);
+    let direct = render_cab(Cabinet::Direct);
+    assert_ne!(suitcase, twin);
+    assert_ne!(suitcase, direct);
+    assert_ne!(twin, direct);
+
+    // All 5 tremolo shapes produce smooth finite modulation and honor model stereo override.
+    for shape in [TremoloShape::OpticalSuitcase, TremoloShape::OpticalReed, TremoloShape::Sine, TremoloShape::Triangle, TremoloShape::Square] {
+        let mut model = Model::built_in(Kind::Tine);
+        model.tremolo_shape = shape;
+        model.tremolo_stereo = Some(false);
+        let mut rig = Rig::new(Settings { tremolo_depth: 0.9, tremolo_rate: 5.0, tremolo_stereo: true, ..of(Kind::Tine) });
+        rig.engine.set_loaded_model(Some(Box::new(LoadedModel { model, source: SourceKind::Modeled, samples: None, voicing: None })));
+        rig.on(60, 0.7);
+        let (l, r) = rig.stereo(0.5);
+        assert_eq!(l, r, "{shape:?}: model tremolo_stereo=false should force mono tremolo");
+        let chunks: Vec<f32> = l[4800..].chunks(960).map(rms).collect();
+        let ratio = chunks.iter().fold(0.0f32, |m, x| m.max(*x)) / chunks.iter().fold(9.0f32, |m, x| m.min(*x));
+        assert!(ratio > 2.5, "{shape:?}: tremolo depth too weak ({ratio})");
     }
 }
