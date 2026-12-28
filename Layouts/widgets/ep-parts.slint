@@ -102,21 +102,59 @@ export component ResPlot inherits Rectangle {
 export component CabPlot inherits Rectangle {
     in property <int> cab; in property <float> bass; in property <float> treb; in property <float> drive;
     in property <color> c-cab; in property <color> c-drv; in property <color> bg; in property <color> brd;
+    property <float> w: max(1, self.width / 1px);
+    property <float> h: max(1, self.height / 1px);
+    property <float> d: w / 32.0;
+    property <color> line-col: drive > 0.35 ? c-drv : c-cab;
+    property <color> fill-col: c-cab.with-alpha(0.18 + drive * 0.22);
+
+    pure function sr(x: float) -> float { return 0.5 * (x + Math.sqrt(x * x + 0.0025)); }
+
+    pure function f(i: float) -> float {
+        let u = i / 32.0;
+        let hp = cab == 0 ? 0.0 : (cab == 3 ? sr(0.22 - u) * 1.8 : sr(0.12 - u) * 1.6);
+        let lp = cab == 0 ? 0.0 : (cab == 3 ? sr(u - 0.62) * 1.3 : (cab == 1 ? sr(u - 0.72) * 1.3 : sr(u - 0.84) * 1.2));
+        let body = cab == 1 ? 0.14 * Math.exp(-Math.pow((u - 0.22) / 0.12, 2)) : 0.0;
+        let mid = (cab == 1 ? -0.10 : (cab == 2 ? -0.18 : (cab == 3 ? 0.26 : 0.0))) * Math.exp(-Math.pow((u - 0.48) / 0.14, 2));
+        let pres = (cab == 1 ? 0.09 : (cab == 2 ? 0.16 : (cab == 4 ? 0.22 : 0.0))) * Math.exp(-Math.pow((u - 0.74) / 0.13, 2));
+        let bs = (bass - 0.5) * 0.44 / (1.0 + Math.exp((u - 0.28) * 9.0));
+        let tr = (treb - 0.5) * 0.44 / (1.0 + Math.exp((0.72 - u) * 9.0));
+        return h * (1.0 - max(0.06, min(0.94, 0.52 - hp - lp + body + mid + pres + bs + tr + drive * 0.08)));
+    }
+
     background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
     Rectangle { x: 0; y: parent.height * 0.48; width: parent.width; height: 1px; background: brd; }
-    for i in 16: Rectangle {
-        property <float> u: (i + 0.5) / 16.0;
-        property <float> hp: root.cab == 0 ? 0.0 : (root.cab == 3 ? (u < 0.22 ? (0.22 - u) * 1.8 : 0.0) : (u < 0.12 ? (0.12 - u) * 1.6 : 0.0));
-        property <float> lp: root.cab == 0 ? 0.0 : (root.cab == 3 ? (u > 0.62 ? (u - 0.62) * 1.3 : 0.0) : (root.cab == 1 ? (u > 0.72 ? (u - 0.72) * 1.3 : 0.0) : (u > 0.84 ? (u - 0.84) * 1.2 : 0.0)));
-        property <float> body: root.cab == 1 ? 0.14 * Math.exp(-Math.pow((u - 0.22) / 0.12, 2)) : 0.0;
-        property <float> mid: (root.cab == 1 ? -0.10 : (root.cab == 2 ? -0.18 : (root.cab == 3 ? 0.26 : 0.0))) * Math.exp(-Math.pow((u - 0.48) / 0.14, 2));
-        property <float> pres: (root.cab == 1 ? 0.09 : (root.cab == 2 ? 0.16 : (root.cab == 4 ? 0.22 : 0.0))) * Math.exp(-Math.pow((u - 0.74) / 0.13, 2));
-        property <float> bs: (root.bass - 0.5) * 0.44 * max(0.0, 1.0 - u * 2.1);
-        property <float> tr: (root.treb - 0.5) * 0.44 * max(0.0, u * 2.1 - 1.1);
-        property <float> lv: max(0.06, min(0.94, 0.52 - hp - lp + body + mid + pres + bs + tr + root.drive * 0.08));
-        x: parent.width * i / 16; y: parent.height * (1.0 - lv); width: max(2px, parent.width / 16 + 0.5px); height: parent.height * lv;
-        background: root.c-cab.with-alpha(0.18 + root.drive * 0.22);
-        Rectangle { x: 0; y: 0; width: parent.width; height: 2px; background: root.drive > 0.35 ? root.c-drv : root.c-cab; }
+    Path {
+        width: 100%; height: 100%; fill: fill-col; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:h;}LineTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
+        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:w;y:f(32);}LineTo{x:w;y:h;}Close{}
+    }
+    Path {
+        width: 100%; height: 100%; stroke: line-col; stroke-width: 2px; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
+        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:w;y:f(32);}
+    }
+}
+
+component TremWave {
+    in property <int> shape; in property <float> cyc; in property <float> dep; in property <float> phase;
+    in property <length> thick; in property <color> ink;
+    property <float> w: max(1, self.width / 1px); property <float> h: max(1, self.height / 1px); property <float> d: w / 40.0;
+
+    pure function f(i: float) -> float {
+        let t = i / 40.0 * cyc + phase;
+        let p = t - Math.floor(t);
+        let s = shape == 4 ? (Math.sin(p * 360deg) >= 0 ? 1.0 : 0.0)
+              : (shape == 3 ? (p < 0.5 ? 2.0 * p : 2.0 * (1.0 - p))
+              : (shape == 1 ? (p < 0.42 ? p / 0.42 : (1.0 - p) / 0.58)
+              : (0.5 + 0.5 * Math.sin(p * 360deg))));
+        return h * (0.14 + (1.0 - s) * dep * 0.72);
+    }
+
+    Path {
+        width: 100%; height: 100%; stroke: ink; stroke-width: thick; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}
+        LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:d*32;y:f(32);}LineTo{x:d*33;y:f(33);}LineTo{x:d*34;y:f(34);}LineTo{x:d*35;y:f(35);}LineTo{x:d*36;y:f(36);}LineTo{x:d*37;y:f(37);}LineTo{x:d*38;y:f(38);}LineTo{x:d*39;y:f(39);}LineTo{x:w;y:f(40);}
     }
 }
 
@@ -124,30 +162,12 @@ export component TremPlot inherits Rectangle {
     in property <int> shape; in property <float> depth; in property <float> rate; in property <bool> stereo;
     in property <string> label; in property <length> fs; in property <length> stroke;
     in property <color> c1; in property <color> c2; in property <color> bg; in property <color> brd; in property <color> muted;
-    property <float> cyc: 1.2 + root.rate * 1.4;
-    property <float> dep: max(0.08, root.depth);
+    property <float> cyc: 1.2 + rate * 1.4; property <float> dep: max(0.08, depth);
     background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
     Rectangle { x: 0; y: parent.height * 0.5; width: parent.width; height: 1px; background: brd; }
-    for k in 20: Seg {
-        property <float> t0: k / 20.0 * root.cyc; property <float> t1: (k + 1) / 20.0 * root.cyc;
-        property <float> p0: t0 - Math.floor(t0); property <float> p1: t1 - Math.floor(t1);
-        property <float> s0: root.shape == 4 ? (Math.sin(p0 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p0 < 0.5 ? 2.0 * p0 : 2.0 * (1.0 - p0)) : (root.shape == 1 ? (p0 < 0.42 ? p0 / 0.42 : (1.0 - p0) / 0.58) : (0.5 + 0.5 * Math.sin(p0 * 360deg))));
-        property <float> s1: root.shape == 4 ? (Math.sin(p1 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p1 < 0.5 ? 2.0 * p1 : 2.0 * (1.0 - p1)) : (root.shape == 1 ? (p1 < 0.42 ? p1 / 0.42 : (1.0 - p1) / 0.58) : (0.5 + 0.5 * Math.sin(p1 * 360deg))));
-        ax: parent.width * k / 20.0; ay: parent.height * (0.14 + (1.0 - s0) * root.dep * 0.72);
-        bx: parent.width * (k + 1) / 20.0; by: parent.height * (0.14 + (1.0 - s1) * root.dep * 0.72);
-        thick: root.stroke; ink: root.c1;
-    }
-    for k in 20: Seg {
-        visible: root.stereo;
-        property <float> t0: k / 20.0 * root.cyc + 0.5; property <float> t1: (k + 1) / 20.0 * root.cyc + 0.5;
-        property <float> p0: t0 - Math.floor(t0); property <float> p1: t1 - Math.floor(t1);
-        property <float> s0: root.shape == 4 ? (Math.sin(p0 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p0 < 0.5 ? 2.0 * p0 : 2.0 * (1.0 - p0)) : (root.shape == 1 ? (p0 < 0.42 ? p0 / 0.42 : (1.0 - p0) / 0.58) : (0.5 + 0.5 * Math.sin(p0 * 360deg))));
-        property <float> s1: root.shape == 4 ? (Math.sin(p1 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p1 < 0.5 ? 2.0 * p1 : 2.0 * (1.0 - p1)) : (root.shape == 1 ? (p1 < 0.42 ? p1 / 0.42 : (1.0 - p1) / 0.58) : (0.5 + 0.5 * Math.sin(p1 * 360deg))));
-        ax: parent.width * k / 20.0; ay: parent.height * (0.14 + (1.0 - s0) * root.dep * 0.72);
-        bx: parent.width * (k + 1) / 20.0; by: parent.height * (0.14 + (1.0 - s1) * root.dep * 0.72);
-        thick: 1.5px; ink: root.c2.with-alpha(0.75);
-    }
-    Text { x: 4px; y: parent.height - root.fs - 4px; width: parent.width - 8px; height: root.fs + 3px; text: root.label; color: root.muted; font-size: root.fs; horizontal-alignment: right; vertical-alignment: center; }
+    TremWave { visible: stereo; width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.5; thick: 1.5px; ink: c2.with-alpha(0.75); }
+    TremWave { width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.0; thick: stroke; ink: c1; }
+    Text { x: 4px; y: parent.height - fs - 4px; width: parent.width - 8px; height: fs + 3px; text: label; color: muted; font-size: fs; horizontal-alignment: right; vertical-alignment: center; }
 }
 
 export component EnvPlot inherits Rectangle {
@@ -158,17 +178,18 @@ export component EnvPlot inherits Rectangle {
     property <length> n-h: 3px + noise * (self.height * 0.26);
     background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
     Seg { ax: 3px; ay: parent.height - 3px; bx: 7px; by: 5px; thick: stroke; ink: c-out; }
-    Seg { ax: 7px; ay: 5px; bx: root.k1; by: parent.height * (0.58 - decay * 0.28); thick: stroke; ink: c-out; }
-    Seg { ax: root.k1; ay: parent.height * (0.58 - decay * 0.28); bx: root.r1; by: parent.height - 3px; thick: stroke; ink: c-out; }
-    Rectangle { visible: noise > 0.02; x: root.k1 - 1px; y: parent.height - root.n-h - 2px; width: 2px; height: root.n-h; background: c-noise.with-alpha(0.8); }
+    Seg { ax: 7px; ay: 5px; bx: k1; by: parent.height * (0.58 - decay * 0.28); thick: stroke; ink: c-out; }
+    Seg { ax: k1; ay: parent.height * (0.58 - decay * 0.28); bx: r1; by: parent.height - 3px; thick: stroke; ink: c-out; }
+    Rectangle { visible: noise > 0.02; x: k1 - 1px; y: parent.height - n-h - 2px; width: 2px; height: n-h; background: c-noise.with-alpha(0.8); }
 }
 
 export component RockerRow inherits Rectangle {
     in property <bool> bri; in property <bool> trb; in property <bool> med; in property <bool> sft;
     in property <color> accent; in property <color> bg; in property <color> muted; in property <color> brd; in property <length> fs;
     property <length> rw: (self.width - 9px) / 4;
-    RockerPill { x: 0; y: 0; width: root.rw; height: 100%; label: "BRI"; active: root.bri; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
-    RockerPill { x: root.rw + 3px; y: 0; width: root.rw; height: 100%; label: "TRB"; active: root.trb; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
-    RockerPill { x: 2 * (root.rw + 3px); y: 0; width: root.rw; height: 100%; label: "MED"; active: root.med; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
-    RockerPill { x: 3 * (root.rw + 3px); y: 0; width: root.rw; height: 100%; label: "SFT"; active: root.sft; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
+    property <color> onb: accent.with-alpha(0.24); property <color> off: muted.with-alpha(0.65);
+    RockerPill { x: 0; y: 0; width: rw; height: 100%; label: "BRI"; active: bri; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
+    RockerPill { x: rw + 3px; y: 0; width: rw; height: 100%; label: "TRB"; active: trb; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
+    RockerPill { x: 2 * (rw + 3px); y: 0; width: rw; height: 100%; label: "MED"; active: med; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
+    RockerPill { x: 3 * (rw + 3px); y: 0; width: rw; height: 100%; label: "SFT"; active: sft; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
 }
