@@ -16,12 +16,13 @@ use oscairn_plugin::clap_sys::ext::state::{clap_host_state, CLAP_EXT_STATE};
 use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::clap_plugin;
 use oscairn_plugin::sys;
-use oscairn_sample_io::Found;
+use oscairn_sample_io::{Found, Streamer};
+use oscairn_sample_playback::Streams;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The `item-picker`'s id in the layout: part of the saved state, permanent.
@@ -58,6 +59,12 @@ pub struct Shared {
     next: AtomicPtr<LoadedModel>,
     /// Replaced model returned by the audio thread for the main thread to drop.
     old: AtomicPtr<LoadedModel>,
+    /// Whether a `Streamer` + `Streams` pair has been provisioned for the active engine.
+    streaming: AtomicBool,
+    /// Newly created `Streamer` waiting for the audio thread to take (zero alloc/dealloc on audio thread).
+    pending_streamer: AtomicPtr<Streamer>,
+    /// Newly created `Streams` pool waiting for the audio thread to take.
+    pending_streams: AtomicPtr<Streams>,
 }
 
 // SAFETY: `host` is only used by the methods marked main-thread; the rest is a mutex and atomics owning heap boxes.
@@ -77,6 +84,13 @@ fn free_model(p: *mut LoadedModel) {
     }
 }
 
+fn free_boxed<T>(p: *mut T) {
+    if !p.is_null() {
+        // SAFETY: created via `Box::into_raw` and uniquely taken by atomic swap.
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
 impl Shared {
     /// What `Plugin::new` shares with the `clap_plugin` it is made for.
     pub fn starting() -> Arc<Shared> {
@@ -86,10 +100,36 @@ impl Shared {
     }
 
     fn new(host: *const clap_host) -> Shared {
-        Shared { host, choice: Mutex::default(), next: AtomicPtr::new(null_mut()), old: AtomicPtr::new(null_mut()) }
+        Shared {
+            host,
+            choice: Mutex::default(),
+            next: AtomicPtr::new(null_mut()),
+            old: AtomicPtr::new(null_mut()),
+            streaming: AtomicBool::new(false),
+            pending_streamer: AtomicPtr::new(null_mut()),
+            pending_streams: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    /// [main-thread] Provisions a `(Streamer, Streams)` pair if not already active for this instance.
+    fn ensure_streamer(&self) {
+        if self.streaming.load(Acquire) {
+            return;
+        }
+        match Streamer::new() {
+            Ok((streamer, streams)) => {
+                free_boxed(self.pending_streams.swap(Box::into_raw(Box::new(streams)), AcqRel));
+                free_boxed(self.pending_streamer.swap(Box::into_raw(Box::new(streamer)), AcqRel));
+                self.streaming.store(true, Release);
+            }
+            Err(e) => self.warn(&format!("cannot start sample streaming I/O thread: {e}")),
+        }
     }
 
     fn put(&self, choice: Choice) {
+        if choice.model.as_ref().is_some_and(LoadedModel::streams) {
+            self.ensure_streamer();
+        }
         let next = match choice.model.clone() {
             Some(m) => Box::into_raw(Box::new(m)),
             None => revert_ptr(),
@@ -97,6 +137,35 @@ impl Shared {
         *self.choice.lock().unwrap_or_else(PoisonError::into_inner) = choice;
         free_model(self.next.swap(next, AcqRel));
         self.collect();
+    }
+
+    /// [audio-thread] Takes a newly provisioned `(Streamer, Streams)` pair without locking, allocating, or freeing.
+    pub fn take_streaming(&self) -> Option<(Box<Streamer>, Box<Streams>)> {
+        let streamer = self.pending_streamer.swap(null_mut(), AcqRel);
+        if streamer.is_null() {
+            return None;
+        }
+        let streams = self.pending_streams.swap(null_mut(), AcqRel);
+        debug_assert!(!streams.is_null());
+        // SAFETY: both pointers were created via `Box::into_raw` in `ensure_streamer` and uniquely taken here.
+        Some((unsafe { Box::from_raw(streamer) }, unsafe { Box::from_raw(streams) }))
+    }
+
+    /// [main-thread] Marks streaming state when `Ep::activate` provisions its own `(Streamer, Streams)`.
+    pub fn mark_streaming(&self, on: bool) {
+        self.streaming.store(on, Release);
+    }
+
+    /// [main-thread] Clears any unconsumed pending streaming handles on `Ep::deactivate`.
+    pub fn reset_streaming(&self) {
+        self.streaming.store(false, Release);
+        free_boxed(self.pending_streams.swap(null_mut(), AcqRel));
+        free_boxed(self.pending_streamer.swap(null_mut(), AcqRel));
+    }
+
+    /// True if the currently loaded model uses disk streaming or a streaming pool is active.
+    pub fn is_streaming(&self) -> bool {
+        self.streaming.load(Acquire) || self.choice.lock().unwrap_or_else(PoisonError::into_inner).model.as_ref().is_some_and(LoadedModel::streams)
     }
 
     /// [audio-thread] Takes the next pending model without locking, allocating, or freeing.
@@ -198,6 +267,7 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         free_model(self.next.swap(null_mut(), AcqRel));
+        self.reset_streaming();
         self.collect();
     }
 }

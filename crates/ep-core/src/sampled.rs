@@ -3,9 +3,13 @@
 
 use crate::model::{KeyVoicing, Model};
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use oscairn_sample_playback::simd::Vf;
+use oscairn_sample_playback::stream::Streams;
 use oscairn_sample_playback::view::GUARD_PRE;
-use oscairn_sample_playback::SampleView;
+use oscairn_sample_playback::{Heads, Hermite, Reader, SampleView, Window, PIECE};
 
 /// Which backend an EP model uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +48,7 @@ pub struct SampleRegion {
     pub sample: u16,
 }
 
-/// Decoded samples and key/velocity regions for a `"sampled"` or `"hybrid"` EP model.
+/// Decoded (or head-preloaded + streamed) samples and key/velocity regions for a `"sampled"` or `"hybrid"` EP model.
 #[derive(Clone)]
 pub struct SampleBank {
     pub samples: Vec<SampleView>,
@@ -60,9 +64,15 @@ impl Default for SampleBank {
 }
 
 impl SampleBank {
-    /// Total bytes of PCM sample buffers held in memory.
+    /// Total bytes of unique PCM sample buffers held in RAM (heads and kept loop bodies).
     pub fn bytes(&self) -> u64 {
-        self.samples.iter().flat_map(SampleView::buffers).map(|b| b.len() as u64 * 2).sum()
+        let mut seen = BTreeSet::new();
+        self.samples.iter().flat_map(SampleView::buffers).filter(|b| seen.insert(Arc::as_ptr(b) as usize)).map(|b| b.len() as u64 * 2).sum()
+    }
+
+    /// True when any region in this bank streams its sustain tail from disk.
+    pub fn streams(&self) -> bool {
+        self.samples.iter().any(SampleView::streams)
     }
 
     /// Selects the best region for `midi` (0..=127) and `vel` (1..=127).
@@ -116,56 +126,95 @@ impl LoadedModel {
         self.samples.as_ref().map_or(0, SampleBank::bytes)
     }
 
+    /// True when this model uses disk streaming for any of its sample regions.
+    pub fn streams(&self) -> bool {
+        self.samples.as_ref().is_some_and(SampleBank::streams)
+    }
+
     pub fn key_voicing(&self, key: i16) -> KeyVoicing {
         self.voicing.as_deref().and_then(|table| table.get(usize::try_from(key).ok()?)).copied().unwrap_or(KeyVoicing::NEUTRAL)
     }
 }
 
-/// Per-voice sample playback state (fixed-size, Copy, zero heap allocations).
-#[derive(Clone, Copy)]
+/// Per-voice sample playback state (fixed-size, zero heap allocations).
 pub(crate) struct SamplePlay {
     pub active: bool,
     sample: u16,
-    frame: u32,
-    frac: f32,
+    channels: u8,
     /// Source frames per 1x engine sample at pitch offset 0.
     base_step: f32,
-    end: u32,
-    loop_start: u32,
-    loop_end: u32,
-    looped: bool,
     gain: f32,
     env: f32,
     /// Natural per-half-sample decay factor (for looped samples or shortened decay).
     half_decay: f32,
+    /// Playback reader for streamed (or `Streams`-enabled) views.
+    reader: Reader,
+    /// 4-lane playback heads (lane 0 used by this voice, lanes 1..4 idle).
+    heads: Heads<4>,
+    /// True when playing through `reader` + `heads`; false for the zero-overhead RAM-only fallback.
+    using_reader: bool,
+    /// RAM-only fallback cursor when no `Streams` pool is attached.
+    frame: u32,
+    frac: f32,
+    end: u32,
+    loop_start: u32,
+    loop_end: u32,
+    looped: bool,
 }
 
 impl SamplePlay {
-    pub const INACTIVE: SamplePlay = SamplePlay {
-        active: false,
-        sample: 0,
-        frame: 0,
-        frac: 0.0,
-        base_step: 1.0,
-        end: 0,
-        loop_start: 0,
-        loop_end: 0,
-        looped: false,
-        gain: 0.0,
-        env: 0.0,
-        half_decay: 1.0,
-    };
+    pub fn inactive() -> SamplePlay {
+        SamplePlay {
+            active: false,
+            sample: 0,
+            channels: 1,
+            base_step: 1.0,
+            gain: 0.0,
+            env: 0.0,
+            half_decay: 1.0,
+            reader: Reader::default(),
+            heads: Heads::default(),
+            using_reader: false,
+            frame: 0,
+            frac: 0.0,
+            end: 0,
+            loop_start: 0,
+            loop_end: 0,
+            looped: false,
+        }
+    }
 
-    pub fn trigger(&mut self, midi_key: i16, velocity: f32, decay_scale: f32, voicing: KeyVoicing, bank: &SampleBank, rate: f32) {
+    /// Releases any active streaming ring and clears the reader.
+    pub fn stop(&mut self, streams: Option<&mut Streams>) {
+        if let Some(streams) = streams {
+            self.reader.stop(streams);
+        }
+        self.reader = Reader::default();
+        self.using_reader = false;
+        self.active = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger(
+        &mut self,
+        midi_key: i16,
+        velocity: f32,
+        decay_scale: f32,
+        voicing: KeyVoicing,
+        bank: &SampleBank,
+        streams: Option<&mut Streams>,
+        rate: f32,
+    ) {
+        let mut streams = streams;
+        self.stop(streams.as_deref_mut());
+
         let midi = midi_key.clamp(0, 127) as u8;
         let vel = ((velocity.clamp(0.0, 1.0) * 127.0) + 0.5) as i32;
         let vel = vel.clamp(1, 127) as u8;
         let Some(region) = bank.select(midi, vel) else {
-            *self = Self::INACTIVE;
             return;
         };
         let Some(view) = bank.samples.get(usize::from(region.sample)) else {
-            *self = Self::INACTIVE;
             return;
         };
         let semitones = f32::from(midi) - f32::from(region.root) + f32::from(region.transpose) + (region.tune_cents + voicing.tune_cents) * 0.01;
@@ -177,33 +226,61 @@ impl SamplePlay {
         let voicing_gain = if voicing.level_db == 0.0 { 1.0 } else { libm::powf(10.0, voicing.level_db / 20.0) };
         let gain = region.gain * vel_gain * bank.level * voicing_gain;
 
+        let is_looped = view.looped().is_some() || region.looped;
         let half_decay = if decay_scale < 0.999 {
             let t60 = (8.0 * decay_scale).max(0.1);
             libm::expf(-1.5 * core::f32::consts::LN_10 / (t60 * rate))
-        } else if region.looped {
+        } else if is_looped {
             libm::expf(-1.5 * core::f32::consts::LN_10 / (12.0 * rate))
         } else {
             1.0
         };
 
+        if let Some(streams) = streams {
+            // SAFETY: `view` lives in `Engine::installed: Option<Box<LoadedModel>>`, which stays alive and in place
+            // until all active sampled voices have faded out and called `stop` (clearing `self.reader`), and in
+            // `Engine::reset` / `Engine::drop`.
+            let Some(reader) = (unsafe { Reader::start(view, streams) }) else {
+                return;
+            };
+            self.heads.start(0);
+            self.active = true;
+            self.sample = region.sample;
+            self.channels = view.channels();
+            self.base_step = base_step;
+            self.gain = gain;
+            self.env = 1.0;
+            self.half_decay = half_decay;
+            self.reader = reader;
+            self.using_reader = true;
+            return;
+        }
+
+        // Without a `Streams` pool, only RAM-resident views can play.
+        if view.streams() || view.head() < view.frames() {
+            return;
+        }
         let total = view.frames();
         let start = region.start.min(total.saturating_sub(1));
         let end = if region.end == 0 || region.end > total { total } else { region.end };
-
-        *self = SamplePlay {
-            active: true,
-            sample: region.sample,
-            frame: start,
-            frac: 0.0,
-            base_step,
-            end,
-            loop_start: region.loop_start,
-            loop_end: region.loop_end,
-            looped: region.looped,
-            gain,
-            env: 1.0,
-            half_decay,
+        let (looped, loop_start, loop_end) = match view.looped() {
+            Some(l) => (true, l.start, l.end),
+            None => (region.looped, region.loop_start, region.loop_end),
         };
+        self.active = true;
+        self.sample = region.sample;
+        self.channels = view.channels();
+        self.base_step = base_step;
+        self.gain = gain;
+        self.env = 1.0;
+        self.half_decay = half_decay;
+        self.using_reader = false;
+        self.frame = start;
+        self.frac = 0.0;
+        self.end = end;
+        self.loop_start = loop_start;
+        self.loop_end = loop_end;
+        self.looped = looped;
     }
 
     pub fn level(&self) -> f32 {
@@ -215,10 +292,85 @@ impl SamplePlay {
     }
 
     /// Adds 2x-oversampled audio into `x` (length = `2 * frames`), applying pitch bend and damper decay.
-    pub fn add_2x(&mut self, x: &mut [f32], bank: &SampleBank, pitch_semitones: f32, half_damper: f32) {
+    /// Returns `true` if the stream fell behind (underrun), signaling the voice to fade out cleanly.
+    pub fn add_2x(
+        &mut self,
+        x: &mut [f32],
+        bank: &SampleBank,
+        streams: Option<&mut Streams>,
+        window: &mut Window,
+        pitch_semitones: f32,
+        half_damper: f32,
+    ) -> bool {
         if !self.active {
-            return;
+            return false;
         }
+        if self.using_reader {
+            return self.add_2x_reader(x, streams, window, pitch_semitones, half_damper);
+        }
+        self.add_2x_ram(x, bank, pitch_semitones, half_damper);
+        false
+    }
+
+    fn add_2x_reader(&mut self, x: &mut [f32], streams: Option<&mut Streams>, window: &mut Window, pitch_semitones: f32, half_damper: f32) -> bool {
+        let Some(streams) = streams else {
+            self.stop(None);
+            return false;
+        };
+        let pitch_ratio = if pitch_semitones == 0.0 { 1.0 } else { libm::powf(2.0, pitch_semitones / 12.0) };
+        let step = (0.5 * self.base_step * pitch_ratio).clamp(0.005, MAX_STEP);
+        let damp = half_damper * self.half_decay;
+        let mut late = false;
+
+        for chunk in x.chunks_mut(PIECE) {
+            let n = chunk.len();
+            self.heads.set_step(0, f64::from(step), 0, true);
+            if self.channels == 2 {
+                let base = self.heads.feed::<Hermite, 2>(0, &mut self.reader, streams, n, window);
+                let bases = [base, self.heads.idle::<2>(1), self.heads.idle::<2>(2), self.heads.idle::<2>(3)];
+                let mut out = [[Vf::zero(); PIECE]; 2];
+                // SAFETY: `bases` came from `feed`/`idle` immediately above with `Hermite`, `C = 2`, and `n <= PIECE`;
+                // `window` is alive for this call and `0 + W <= 4`.
+                unsafe { self.heads.fetch::<Hermite, 2>(0, n, &bases, || Vf::splat(1.0), &mut out) };
+                for (s, dst) in chunk.iter_mut().enumerate() {
+                    self.env *= damp;
+                    if self.env < SILENT {
+                        self.active = false;
+                        break;
+                    }
+                    let mono = 0.5 * (out[0][s].to_array()[0] + out[1][s].to_array()[0]) * (1.0 / 32768.0);
+                    *dst += mono * self.gain * self.env;
+                }
+            } else {
+                let base = self.heads.feed::<Hermite, 1>(0, &mut self.reader, streams, n, window);
+                let bases = [base, self.heads.idle::<1>(1), self.heads.idle::<1>(2), self.heads.idle::<1>(3)];
+                let mut out = [[Vf::zero(); PIECE]; 1];
+                // SAFETY: `bases` came from `feed`/`idle` immediately above with `Hermite`, `C = 1`, and `n <= PIECE`;
+                // `window` is alive for this call and `0 + W <= 4`.
+                unsafe { self.heads.fetch::<Hermite, 1>(0, n, &bases, || Vf::splat(1.0), &mut out) };
+                for (s, dst) in chunk.iter_mut().enumerate() {
+                    self.env *= damp;
+                    if self.env < SILENT {
+                        self.active = false;
+                        break;
+                    }
+                    let mono = out[0][s].to_array()[0] * (1.0 / 32768.0);
+                    *dst += mono * self.gain * self.env;
+                }
+            }
+            if self.reader.late() {
+                self.reader.give_up();
+                late = true;
+            }
+            if !self.active || self.reader.ended() {
+                self.stop(Some(streams));
+                break;
+            }
+        }
+        late
+    }
+
+    fn add_2x_ram(&mut self, x: &mut [f32], bank: &SampleBank, pitch_semitones: f32, half_damper: f32) {
         let Some(view) = bank.samples.get(usize::from(self.sample)) else {
             self.active = false;
             return;

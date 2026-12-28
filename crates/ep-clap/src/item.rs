@@ -5,21 +5,28 @@
 use oscairn_ep_core::{
     Attack, Cabinet, CabinetCurve, ClavinetPickup, KeyVoicing, Kind, LoadedModel, Mode, Model, SampleBank, SampleRegion, SourceKind, Thump, TremoloShape, MODES,
 };
-use oscairn_sample_io::pack::{Decoder, Found, Pack};
+use oscairn_sample_io::loader::{HEAD_FRAMES, MAX_LOOP_BODY};
+use oscairn_sample_io::pack::{Decoder, Found, Pack, Record};
+use oscairn_sample_io::streamer::Frames;
+use oscairn_sample_playback::view::{Loop, GUARD_POST, GUARD_PRE, OVERREAD};
 use oscairn_sample_playback::SampleView;
+use samplepack::pack::{RecordInfo, MAX_PACK};
 use samplepack::waveform::{Waveform, MAX_BYTES as MAX_WAVEFORM_BYTES};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The item type, and its document's `format`.
 pub const TYPE: &str = "org.oscairn.ep.model";
 /// The newest document version this build reads.
 pub const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024;
-/// Maximum decoded PCM sample bytes held in memory per model (128 MiB).
-const MAX_SAMPLE_BYTES: u64 = 128 << 20;
+/// Models with total decoded PCM at or below this threshold (64 MiB) stay 100% RAM-resident with zero disk-thread
+/// wakeups. Larger sampled models preload only the attack head (~250 ms) and stream sustain tails via
+/// `oscairn-sample-io::Streamer`.
+pub const STREAM_THRESHOLD_BYTES: u64 = 64 << 20;
 
 /// A waveform reference in a `"hybrid"` or `"sampled"` EP model's `notes` section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -546,6 +553,11 @@ pub fn read(path: &Path, id: &str) -> Result<Model, String> {
 
 /// Reads an installed item's document and loads its `.owf`/`.osp` samples if `"hybrid"` or `"sampled"`.
 pub fn load(path: &Path, id: &str, resolver: &dyn SampleResolver) -> Result<(LoadedModel, Vec<AssetDep>), String> {
+    load_with_threshold(path, id, resolver, STREAM_THRESHOLD_BYTES)
+}
+
+/// Like [`load`], with an explicit decoded-PCM byte threshold above which long samples stream sustain tails from disk.
+pub fn load_with_threshold(path: &Path, id: &str, resolver: &dyn SampleResolver, stream_threshold: u64) -> Result<(LoadedModel, Vec<AssetDep>), String> {
     let fail = |e: String| format!("{}: {e}", path.display());
     let text = read_text(path)?;
     let parsed = parse_item(&text).map_err(fail)?;
@@ -556,7 +568,7 @@ pub fn load(path: &Path, id: &str, resolver: &dyn SampleResolver) -> Result<(Loa
         return Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: None, voicing: parsed.voicing }, Vec::new()));
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (bank, deps) = load_samples(notes, dir, resolver).map_err(fail)?;
+    let (bank, deps) = load_samples(notes, dir, resolver, stream_threshold).map_err(fail)?;
     Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: Some(bank), voicing: parsed.voicing }, deps))
 }
 
@@ -581,7 +593,39 @@ fn db_to_gain(centi_db: i32) -> f32 {
     10.0f32.powf((centi_db as f32 * 0.01) / 20.0)
 }
 
-fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver) -> Result<(SampleBank, Vec<AssetDep>), String> {
+/// Attack preload window (~250 ms, at least `HEAD_FRAMES` and the record's own preload window when starting at frame 0).
+fn preload_frames(info: &RecordInfo, start: u32) -> u32 {
+    let base = (info.rate / 4).max(HEAD_FRAMES);
+    if start == 0 {
+        base.max(info.window_frames)
+    } else {
+        base
+    }
+}
+
+fn read_guarded(record: &Record, from: u32, count: u32, pre: u32, post: u32, decoder: &mut Decoder, hex: &str) -> Result<Arc<Vec<i16>>, String> {
+    let c = record.info().channels as usize;
+    let total = u64::from(pre) + u64::from(count) + u64::from(post);
+    if total * c as u64 * 2 > MAX_PACK as u64 {
+        return Err(format!("sample {hex}: too long to keep in memory"));
+    }
+    let mut buf = vec![0i16; total as usize * c];
+    let dst = &mut buf[pre as usize * c..][..count as usize * c];
+    record.read(from, dst, decoder).map_err(|e| format!("sample {hex}: {e}"))?;
+    Ok(Arc::new(buf))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ViewKey {
+    record: usize,
+    start: u32,
+    end: u32,
+    loop_start: u32,
+    loop_end: u32,
+    looped: bool,
+}
+
+fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, stream_threshold: u64) -> Result<(SampleBank, Vec<AssetDep>), String> {
     let (wf_path, expected) = match &spec.waveform {
         WaveformRef::Id(raw, hex) => (resolver.resolve_waveform(hex).unwrap_or_else(|| dir.join(format!("{hex}.owf"))), Some(*raw)),
         WaveformRef::Local(rel) => (dir.join(rel), None),
@@ -602,20 +646,105 @@ fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver) -> 
     let wf_hex = hex_string(&wf_id);
     let mut deps = vec![AssetDep { path: format!("waveform:{wf_hex}"), sha256: wf_hex }];
 
-    let mut sample_map: BTreeMap<[u8; 32], u16> = BTreeMap::new();
+    // Collect unique samples referenced by the waveform's key banks.
+    let mut sample_map: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut sample_ids: Vec<[u8; 32]> = Vec::new();
-    let mut regions = Vec::with_capacity(wf.banks());
+    let mut raw_banks = Vec::with_capacity(wf.banks());
     for i in 0..wf.banks() {
         let Some(bank) = wf.bank(i) else { continue };
         let Some(sid) = wf.samples().get(usize::from(bank.sample)).copied() else {
             return Err("waveform bank references missing sample index".into());
         };
-        let idx = match sample_map.get(&sid) {
+        let rec_idx = match sample_map.get(&sid) {
             Some(&idx) => idx,
             None => {
-                let idx = u16::try_from(sample_ids.len()).map_err(|_| "too many samples in model".to_owned())?;
+                let idx = sample_ids.len();
                 sample_map.insert(sid, idx);
                 sample_ids.push(sid);
+                idx
+            }
+        };
+        raw_banks.push((bank, rec_idx));
+    }
+
+    // Resolve and check every referenced sample record (header + frame table only, no PCM decoded yet).
+    let mut local_packs: Option<HashMap<[u8; 32], Found>> = None;
+    let mut records: Vec<(Record, String)> = Vec::with_capacity(sample_ids.len());
+    let mut total_decoded_bytes: u64 = 0;
+    for sid in &sample_ids {
+        let hex = hex_string(sid);
+        let found = match resolver.resolve_sample(&hex, sid)? {
+            Some(f) => f,
+            None => {
+                let packs = local_packs.get_or_insert_with(|| scan_local_packs(dir));
+                packs.remove(sid).ok_or_else(|| format!("sample {hex} is not installed"))?
+            }
+        };
+        let record = found.check().map_err(|e| format!("sample {hex}: {e}"))?;
+        let info = record.info();
+        total_decoded_bytes = total_decoded_bytes.saturating_add(u64::from(info.frames) * u64::from(info.channels) * 2);
+        deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex.clone() });
+        records.push((record, hex));
+    }
+
+    // Small banks (<= 64 MiB decoded PCM) stay 100% RAM-resident with zero disk-thread wakeups.
+    let whole_bank = total_decoded_bytes <= stream_threshold;
+    let mut decoder = Decoder::new();
+    let mut view_map: BTreeMap<ViewKey, u16> = BTreeMap::new();
+    let mut samples: Vec<SampleView> = Vec::new();
+    let mut regions = Vec::with_capacity(raw_banks.len());
+
+    for (bank, rec_idx) in raw_banks {
+        let (record, hex) = &records[rec_idx];
+        let info = record.info();
+        let start = bank.start;
+        let end = if bank.end == 0 { info.frames } else { bank.end };
+        if start >= end || end > info.frames {
+            return Err(format!("sample {hex}: region start..end ({start}..{end}) lies outside 0..{}", info.frames));
+        }
+        let frames = end - start;
+        let looped = (bank.loop_mode != 0).then_some(Loop { start: bank.loop_start, end: bank.loop_end }).filter(|l| l.start < l.end && l.end <= frames);
+        let key =
+            ViewKey { record: rec_idx, start, end, loop_start: looped.map_or(0, |l| l.start), loop_end: looped.map_or(0, |l| l.end), looped: looped.is_some() };
+        let view_idx = match view_map.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = u16::try_from(samples.len()).map_err(|_| "too many sample views in model".to_owned())?;
+                let preload = preload_frames(info, start);
+                let streams = !whole_bank && matches!(info.block_size, 256 | 512 | 1024) && frames > preload;
+                let view = if !streams {
+                    let data = read_guarded(record, start, frames, GUARD_PRE, GUARD_POST, &mut decoder, hex)?;
+                    let view = SampleView::new(data, frames, frames, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
+                    match looped {
+                        Some(l) => view.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?,
+                        None => view,
+                    }
+                } else {
+                    let head = preload;
+                    let data = read_guarded(record, start, head, GUARD_PRE, OVERREAD, &mut decoder, hex)?;
+                    let view = SampleView::new(data, frames, head, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
+                    let make_stream = |stop, stream_loop, tail| Arc::new(Frames { record: record.clone(), start, head, stop, looped: stream_loop, tail });
+                    match looped {
+                        Some(l) if l.end <= head => view.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?,
+                        Some(l) if l.end - l.start <= MAX_LOOP_BODY => {
+                            let body = read_guarded(record, start + l.start, l.end - l.start, 0, OVERREAD, &mut decoder, hex)?;
+                            let view = view.with_loop(l, Some(body)).map_err(|e| format!("sample {hex}: {e}"))?;
+                            if l.start > head {
+                                view.with_stream(make_stream(l.start, None, false))
+                            } else {
+                                view
+                            }
+                        }
+                        Some(l) => {
+                            let view = view.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?;
+                            view.with_stream(make_stream(l.end, Some(l), false))
+                        }
+                        None => view.with_stream(make_stream(frames, None, true)),
+                    }
+                };
+                view.check().map_err(|e| format!("sample {hex}: {e}"))?;
+                view_map.insert(key, idx);
+                samples.push(view);
                 idx
             }
         };
@@ -628,40 +757,13 @@ fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver) -> 
             transpose: bank.transpose,
             tune_cents: bank.tune as f32 * 0.01,
             gain: db_to_gain(bank.level),
-            start: bank.start,
-            end: bank.end,
-            loop_start: bank.loop_start,
-            loop_end: bank.loop_end,
-            looped: bank.loop_mode != 0,
-            sample: idx,
+            start: 0,
+            end: frames,
+            loop_start: looped.map_or(0, |l| l.start),
+            loop_end: looped.map_or(0, |l| l.end),
+            looped: looped.is_some(),
+            sample: view_idx,
         });
-    }
-
-    let mut local_packs: Option<HashMap<[u8; 32], Found>> = None;
-    let mut decoder = Decoder::new();
-    let mut total_bytes: u64 = 0;
-    let mut samples = Vec::with_capacity(sample_ids.len());
-
-    for sid in &sample_ids {
-        let hex = hex_string(sid);
-        let found = match resolver.resolve_sample(&hex, sid)? {
-            Some(f) => f,
-            None => {
-                let packs = local_packs.get_or_insert_with(|| scan_local_packs(dir));
-                packs.remove(sid).ok_or_else(|| format!("sample {hex} is not installed"))?
-            }
-        };
-        let record = found.check().map_err(|e| format!("sample {hex}: {e}"))?;
-        let info = record.info();
-        total_bytes += u64::from(info.frames) * u64::from(info.channels) * 2;
-        if total_bytes > MAX_SAMPLE_BYTES {
-            return Err(format!("the model's samples need more than {} MiB", MAX_SAMPLE_BYTES >> 20));
-        }
-        let mut pcm = vec![0i16; info.frames as usize * info.channels as usize];
-        record.read(0, &mut pcm, &mut decoder).map_err(|e| format!("sample {hex}: {e}"))?;
-        let view = SampleView::whole(&pcm, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
-        samples.push(view);
-        deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex });
     }
 
     Ok((SampleBank { samples, regions, level: spec.level }, deps))

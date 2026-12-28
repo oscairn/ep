@@ -922,3 +922,169 @@ fn selectable_cabinet_and_tremolo_shapes_work() {
         assert!(ratio > 2.5, "{shape:?}: tremolo depth too weak ({ratio})");
     }
 }
+
+#[test]
+fn streamed_playback_is_bit_exact_with_ram_and_underrun_fades_cleanly() {
+    use oscairn_ep_core::{LoadedModel, Model, SampleBank, SampleRegion, SourceKind};
+    use oscairn_sample_playback::stream::{streams, IoState, Source, StreamsIo, STREAMS};
+    use oscairn_sample_playback::view::{GUARD_POST, GUARD_PRE, OVERREAD};
+    use oscairn_sample_playback::SampleView;
+    use std::sync::Arc;
+
+    struct MemSource {
+        pcm: Vec<i16>,
+        channels: usize,
+        head: usize,
+    }
+
+    let pump = |io: &mut StreamsIo, written: &mut [usize; STREAMS]| {
+        for (k, w) in written.iter_mut().enumerate() {
+            match io.poll(k) {
+                IoState::Free => {
+                    *w = 0;
+                    continue;
+                }
+                IoState::Started => *w = 0,
+                IoState::Active => {}
+            }
+            let Some(src) = io.source::<MemSource>(k) else { continue };
+            let (pcm, c, head) = (src.pcm.clone(), src.channels, src.head);
+            let total_frames = pcm.len() / c;
+            let tail_frames = total_frames.saturating_sub(head) + GUARD_POST as usize;
+            while *w < tail_frames {
+                let (room, _) = io.room(k);
+                let unit = 512.min(tail_frames - *w);
+                if room < unit {
+                    break;
+                }
+                let start = head + *w;
+                io.write(k, unit, |f, ch| {
+                    let frame = start + f;
+                    if frame < total_frames {
+                        pcm[frame * c + ch]
+                    } else {
+                        0
+                    }
+                });
+                *w += unit;
+                if *w >= tail_frames {
+                    io.finish(k);
+                }
+            }
+        }
+    };
+
+    let region = SampleRegion {
+        key_lo: 0,
+        key_hi: 127,
+        vel_lo: 1,
+        vel_hi: 127,
+        root: 69,
+        transpose: 0,
+        tune_cents: 0.0,
+        gain: 1.0,
+        start: 0,
+        end: 0,
+        loop_start: 0,
+        loop_end: 0,
+        looped: false,
+        sample: 0,
+    };
+
+    // 1. Bit-exact RAM vs streamed equivalence (both mono and stereo, well past the preload head).
+    for channels in [1usize, 2usize] {
+        let frames = 32_000usize;
+        let head = 4_096usize;
+        let mut pcm = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(RATE);
+            let env = (-t * 1.5).exp();
+            let l = (env * (TAU * 440.0 * t).sin() * 26_000.0) as i16;
+            pcm.push(l);
+            if channels == 2 {
+                let r = (env * (TAU * 440.0 * t + 0.3).sin() * 24_000.0) as i16;
+                pcm.push(r);
+            }
+        }
+
+        let ram_view = SampleView::whole(&pcm, channels as u8, RATE).unwrap();
+        let mut head_buf = vec![0i16; (GUARD_PRE as usize + head + OVERREAD as usize) * channels];
+        head_buf[GUARD_PRE as usize * channels..][..head * channels].copy_from_slice(&pcm[..head * channels]);
+        let src: Source = Arc::new(MemSource { pcm: pcm.clone(), channels, head });
+        let stream_view = SampleView::new(Arc::new(head_buf), frames as u32, head as u32, channels as u8, RATE).unwrap().with_stream(src);
+        stream_view.check().unwrap();
+
+        let render_with = |view: SampleView, do_pump: bool| {
+            let (pool, mut io) = streams(None);
+            let mut written = [0usize; STREAMS];
+            let mut engine = Engine::new(RATE, of(Kind::Tine));
+            engine.set_streams(Some(Box::new(pool)));
+            let bank = SampleBank { samples: vec![view], regions: vec![region], level: 1.0 };
+            engine.set_loaded_model(Some(Box::new(LoadedModel {
+                model: Model::built_in(Kind::Tine),
+                source: SourceKind::Sampled,
+                samples: Some(bank),
+                voicing: None,
+            })));
+            engine.note_on(note(69), 0.9, |_| ());
+            let mut woke = engine.take_stream_wake();
+            if do_pump {
+                pump(&mut io, &mut written);
+            }
+            let total = 24_000usize;
+            let (mut left, mut right) = (vec![0.0f32; total], vec![0.0f32; total]);
+            for (l, r) in left.chunks_mut(128).zip(right.chunks_mut(128)) {
+                engine.render(l, r, |_| ());
+                woke |= engine.take_stream_wake();
+                if do_pump {
+                    pump(&mut io, &mut written);
+                }
+            }
+            (left, right, woke)
+        };
+
+        let (ram_l, ram_r, ram_woke) = render_with(ram_view, false);
+        let (str_l, str_r, str_woke) = render_with(stream_view, true);
+        assert!(!ram_woke, "ch={channels}: RAM-resident view must never wake streamer");
+        assert!(str_woke, "ch={channels}: streamed view must wake streamer");
+        assert_eq!(ram_l, str_l, "ch={channels}: streamed left channel must be bit-exact with RAM");
+        assert_eq!(ram_r, str_r, "ch={channels}: streamed right channel must be bit-exact with RAM");
+        assert!(rms(&str_l[10_000..]) > 0.01, "ch={channels}: streamed sustain tail must be audible");
+    }
+
+    // 2. Underrun (stalled I/O): voice fades out cleanly without clicks and returns its ring to Free.
+    let frames = 32_000usize;
+    let head = 4_096usize;
+    let pcm: Vec<i16> = (0..frames).map(|i| ((TAU * 220.0 * i as f64 / f64::from(RATE)).sin() * 24_000.0) as i16).collect();
+    let mut head_buf = vec![0i16; GUARD_PRE as usize + head + OVERREAD as usize];
+    head_buf[GUARD_PRE as usize..][..head].copy_from_slice(&pcm[..head]);
+    let src: Source = Arc::new(MemSource { pcm, channels: 1, head });
+    let stream_view = SampleView::new(Arc::new(head_buf), frames as u32, head as u32, 1, RATE).unwrap().with_stream(src);
+
+    let (pool, mut io) = streams(None);
+    let mut engine = Engine::new(RATE, of(Kind::Tine));
+    engine.set_streams(Some(Box::new(pool)));
+    engine.set_loaded_model(Some(Box::new(LoadedModel {
+        model: Model::built_in(Kind::Tine),
+        source: SourceKind::Sampled,
+        samples: Some(SampleBank { samples: vec![stream_view], regions: vec![region], level: 1.0 }),
+        voicing: None,
+    })));
+    let mut ended = Vec::new();
+    engine.note_on(note(69), 0.9, |n| ended.push(n.id));
+    assert!(engine.take_stream_wake());
+    // Never write any frames to `io` — simulate a completely stalled disk thread.
+    let mut out_l = vec![0.0f32; 16_000];
+    let mut out_r = vec![0.0f32; 16_000];
+    for (l, r) in out_l.chunks_mut(128).zip(out_r.chunks_mut(128)) {
+        engine.render(l, r, |n| ended.push(n.id));
+    }
+    assert!(out_l.iter().all(|x| x.is_finite() && !x.is_subnormal()));
+    assert_eq!(ended, [69], "underrun voice must end cleanly");
+    assert_eq!(engine.sounding(), 0, "underrun voice must be freed");
+    assert!(rms(&out_l[12_000..]) < 1e-5, "output must be silent after underrun fade");
+    // Poll all rings and verify the released ring returns to Free.
+    for k in 0..STREAMS {
+        assert!(matches!(io.poll(k), IoState::Free));
+    }
+}

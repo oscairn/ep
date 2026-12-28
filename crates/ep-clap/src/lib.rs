@@ -18,6 +18,8 @@ use oscairn_plugin::{
     Asset, AudioPort, Block, Class, Descriptor, Event, Factory, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote,
     CLAP_VERSION,
 };
+use oscairn_sample_io::Streamer;
+use oscairn_sample_playback::stream::POOL_BYTES;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
@@ -30,6 +32,8 @@ pub struct Ep {
     host: Host,
     /// While active.
     engine: Option<Box<Engine>>,
+    /// Active disk-streaming I/O handle (only created when a large streaming model is loaded).
+    streamer: Option<Box<Streamer>>,
     shared: Arc<Shared>,
     /// Host voice-budget cap (0: no cap beyond Polyphony).
     voice_limit: usize,
@@ -108,6 +112,11 @@ impl Ep {
     fn current(&mut self, params: &Params) -> Option<&mut Engine> {
         let engine = self.engine.as_deref_mut()?;
         engine.set(settings(params));
+        if let Some((streamer, streams)) = self.shared.take_streaming() {
+            debug_assert!(self.streamer.is_none());
+            self.streamer = Some(streamer);
+            engine.set_streams(Some(streams));
+        }
         if !engine.is_changing() {
             if let Some(model) = self.shared.take() {
                 engine.set_loaded_model(model);
@@ -171,19 +180,31 @@ impl Plugin for Ep {
     const HONORS_VOLUME: bool = true;
 
     fn new(host: Host) -> Ep {
-        Ep { host, engine: None, shared: Shared::starting(), voice_limit: 0 }
+        Ep { host, engine: None, streamer: None, shared: Shared::starting(), voice_limit: 0 }
     }
     fn accepts_rate(rate: f64) -> bool {
         (8000.0..=384_000.0).contains(&rate)
     }
     fn activate(&mut self, rate: f64, _max_frames: u32) {
+        self.streamer = None;
+        self.shared.reset_streaming();
         let mut engine = Box::new(Engine::new(rate as f32, Settings::default()));
-        engine.set_loaded_model(self.shared.model());
+        let model = self.shared.model();
+        if model.as_deref().is_some_and(oscairn_ep_core::LoadedModel::streams) {
+            if let Ok((streamer, streams)) = Streamer::new() {
+                self.streamer = Some(Box::new(streamer));
+                self.shared.mark_streaming(true);
+                engine.set_streams(Some(Box::new(streams)));
+            }
+        }
+        engine.set_loaded_model(model);
         engine.set_voice_limit(self.voice_limit);
         self.engine = Some(engine);
     }
     fn deactivate(&mut self) {
         self.engine = None;
+        self.streamer = None;
+        self.shared.reset_streaming();
         self.shared.collect();
     }
     fn reset(&mut self) {
@@ -241,6 +262,11 @@ impl Plugin for Ep {
                 count += 1;
             });
         }
+        if engine.take_stream_wake() {
+            if let Some(streamer) = &self.streamer {
+                streamer.wake();
+            }
+        }
         for n in &over[..count] {
             end(block, *n, frames);
         }
@@ -276,7 +302,8 @@ impl Plugin for Ep {
         Ok(())
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        Some(Memory { shared_bytes: 0, context_bytes: Engine::BYTES as u64, asset_bytes: self.shared.sample_bytes() })
+        let stream_pool = if self.shared.is_streaming() { POOL_BYTES as u64 } else { 0 };
+        Some(Memory { shared_bytes: 0, context_bytes: Engine::BYTES as u64 + stream_pool, asset_bytes: self.shared.sample_bytes() })
     }
     fn assets(&self, out: &mut Vec<Asset>) {
         if let Some(Item { id, sha256 }) = self.shared.item() {

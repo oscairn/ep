@@ -10,6 +10,8 @@ use crate::sampled::{SampleBank, SamplePlay, SourceKind};
 use crate::{Note, CHUNK};
 use core::f32::consts::{LN_10, PI};
 use libm::{cosf, expf, fabsf, powf, sinf};
+use oscairn_sample_playback::stream::Streams;
+use oscairn_sample_playback::Window;
 
 const LANES: usize = 4;
 const GROUPS: usize = MODES / LANES;
@@ -44,7 +46,6 @@ pub struct Pickup {
     pub offset: f32,
 }
 
-#[derive(Clone, Copy)]
 pub struct Voice {
     pub note: Note,
     pub state: State,
@@ -101,45 +102,47 @@ pub struct Voice {
 }
 
 impl Voice {
-    pub const FREE: Voice = Voice {
-        note: Note { id: -1, port: -1, channel: -1, key: -1 },
-        state: State::Free,
-        held: false,
-        sostenuto: false,
-        stamp: 0,
-        swing: 0.0,
-        note_tuning: 0.0,
-        volume_target: 1.0,
-        re: ZERO,
-        im: ZERO,
-        mode_hz: ZERO,
-        mode_keep: ZERO,
-        free: [ZERO; 2],
-        turn: [ZERO; 2],
-        gain: ZERO,
-        free_half: [ZERO; 2],
-        half: [ZERO; 2],
-        groups: 0,
-        pitch: 0.0,
-        volume: 1.0,
-        pan_l: 1.0,
-        pan_r: 1.0,
-        push: [0.0; 2],
-        push_step: 0.0,
-        push_left: 0,
-        damper: 0.0,
-        damp_rate: 0.0,
-        reach: 0.0,
-        offset: 0.0,
-        last: 0.0,
-        leak: 0.0,
-        heard: 0.0,
-        scale: 0.0,
-        fade: 1.0,
-        fade_step: 0.0,
-        use_modeled: true,
-        sample: SamplePlay::INACTIVE,
-    };
+    pub fn free() -> Voice {
+        Voice {
+            note: Note { id: -1, port: -1, channel: -1, key: -1 },
+            state: State::Free,
+            held: false,
+            sostenuto: false,
+            stamp: 0,
+            swing: 0.0,
+            note_tuning: 0.0,
+            volume_target: 1.0,
+            re: ZERO,
+            im: ZERO,
+            mode_hz: ZERO,
+            mode_keep: ZERO,
+            free: [ZERO; 2],
+            turn: [ZERO; 2],
+            gain: ZERO,
+            free_half: [ZERO; 2],
+            half: [ZERO; 2],
+            groups: 0,
+            pitch: 0.0,
+            volume: 1.0,
+            pan_l: 1.0,
+            pan_r: 1.0,
+            push: [0.0; 2],
+            push_step: 0.0,
+            push_left: 0,
+            damper: 0.0,
+            damp_rate: 0.0,
+            reach: 0.0,
+            offset: 0.0,
+            last: 0.0,
+            leak: 0.0,
+            heard: 0.0,
+            scale: 0.0,
+            fade: 1.0,
+            fade_step: 0.0,
+            use_modeled: true,
+            sample: SamplePlay::inactive(),
+        }
+    }
 
     /// A new note, still at rest: `strike` sets it moving.
     #[allow(clippy::too_many_arguments)]
@@ -150,6 +153,7 @@ impl Voice {
         model: &Model,
         source: SourceKind,
         bank: Option<&SampleBank>,
+        streams: Option<&mut Streams>,
         voicing: KeyVoicing,
         clavinet_pickup: ClavinetPickup,
         clavinet_mute: f32,
@@ -157,7 +161,9 @@ impl Voice {
         pitch_semitones: f32,
         rate: f32,
     ) {
-        *self = Voice { note, stamp, state: State::Sounding, held: true, use_modeled: source != SourceKind::Sampled, ..Voice::FREE };
+        let mut streams = streams;
+        self.sample.stop(streams.as_deref_mut());
+        *self = Voice { note, stamp, state: State::Sounding, held: true, use_modeled: source != SourceKind::Sampled, ..Voice::free() };
         self.damp_rate = 3.0 * LN_10 / (model.damper * rate);
         self.pitch = pitch_semitones;
         // Player-perspective stereo spread: gentle bass-left to treble-right (±21%), centered at Middle C (60)
@@ -243,14 +249,24 @@ impl Voice {
         }
         if source != SourceKind::Modeled {
             if let Some(bank) = bank {
-                self.sample.trigger(note.key, s.velocity, s.decay, voicing, bank, rate);
+                self.sample.trigger(note.key, s.velocity, s.decay, voicing, bank, streams, rate);
                 self.swing = self.swing.max(self.sample.level());
             }
         }
     }
 
     /// The hammer hits, whether the part rests or moves.
-    pub fn strike(&mut self, model: &Model, source: SourceKind, bank: Option<&SampleBank>, voicing: KeyVoicing, s: Strike, rate: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn strike(
+        &mut self,
+        model: &Model,
+        source: SourceKind,
+        bank: Option<&SampleBank>,
+        streams: Option<&mut Streams>,
+        voicing: KeyVoicing,
+        s: Strike,
+        rate: f32,
+    ) {
         if self.use_modeled {
             let hz = frequency(self.note.key);
             let key_f = f32::from(self.note.key);
@@ -275,7 +291,7 @@ impl Voice {
         }
         if source != SourceKind::Modeled {
             if let Some(bank) = bank {
-                self.sample.trigger(self.note.key, s.velocity, s.decay, voicing, bank, rate);
+                self.sample.trigger(self.note.key, s.velocity, s.decay, voicing, bank, streams, rate);
                 self.swing = self.swing.max(self.sample.level());
             }
         }
@@ -373,13 +389,25 @@ impl Voice {
     }
 
     /// Adds the samples, then the whole voice panned into `bus_l` / `bus_r`, two values a frame. True once ended.
-    fn finish(&mut self, x: &mut [f32], bus_l: &mut [f32], bus_r: &mut [f32], bank: Option<&SampleBank>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        x: &mut [f32],
+        bus_l: &mut [f32],
+        bus_r: &mut [f32],
+        bank: Option<&SampleBank>,
+        streams: Option<&mut Streams>,
+        window: &mut Window,
+        rate: f32,
+    ) -> bool {
         if self.sample.active {
             if let Some(bank) = bank {
                 let half_damper = if self.damper == 0.0 { 1.0 } else { expf(-0.5 * self.damp_rate * self.damper) };
-                self.sample.add_2x(x, bank, self.pitch, half_damper);
+                if self.sample.add_2x(x, bank, streams, window, self.pitch, half_damper) {
+                    self.fade_out(rate);
+                }
             } else {
-                self.sample.active = false;
+                self.sample.stop(streams);
             }
         }
         let vol_from = self.volume;
@@ -529,16 +557,20 @@ impl Batch {
         bus_r: &mut [f32],
         pickup: Pickup,
         bank: Option<&SampleBank>,
-        ended: &mut impl FnMut(&mut Voice),
+        streams: Option<&mut Streams>,
+        window: &mut Window,
+        rate: f32,
+        ended: &mut impl FnMut(&mut Voice, Option<&mut Streams>),
     ) {
+        let mut streams = streams;
         if !(voices[i].use_modeled && voices[i].leak > 0.0) {
-            self.flush(voices, bus_l, bus_r, bank, ended);
+            self.flush(voices, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate, ended);
             let mut x = [0.0f32; 2 * CHUNK];
             let x = &mut x[..bus_l.len()];
             let v = &mut voices[i];
             v.sound(x, pickup);
-            if v.finish(x, bus_l, bus_r, bank) {
-                ended(v);
+            if v.finish(x, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate) {
+                ended(v, streams);
             }
             return;
         }
@@ -547,15 +579,27 @@ impl Batch {
         self.at[self.count] = i;
         self.count += 1;
         if self.count == LANES {
-            self.flush(voices, bus_l, bus_r, bank, ended);
+            self.flush(voices, bus_l, bus_r, bank, streams, window, rate, ended);
         }
     }
 
     /// Finishes the voices waiting. A lane with no voice runs with nothing to keep, and is not read.
-    pub fn flush(&mut self, voices: &mut [Voice], bus_l: &mut [f32], bus_r: &mut [f32], bank: Option<&SampleBank>, ended: &mut impl FnMut(&mut Voice)) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush(
+        &mut self,
+        voices: &mut [Voice],
+        bus_l: &mut [f32],
+        bus_r: &mut [f32],
+        bank: Option<&SampleBank>,
+        streams: Option<&mut Streams>,
+        window: &mut Window,
+        rate: f32,
+        ended: &mut impl FnMut(&mut Voice, Option<&mut Streams>),
+    ) {
         if self.count == 0 {
             return;
         }
+        let mut streams = streams;
         let n = bus_l.len();
         let (mut heard, mut leak) = ([0.0f32; LANES], [0.0f32; LANES]);
         for k in 0..self.count {
@@ -570,8 +614,8 @@ impl Batch {
         for k in 0..self.count {
             let v = &mut voices[self.at[k]];
             v.heard = heard[k];
-            if v.finish(&mut self.x[k][..n], bus_l, bus_r, bank) {
-                ended(v);
+            if v.finish(&mut self.x[k][..n], bus_l, bus_r, bank, streams.as_deref_mut(), window, rate) {
+                ended(v, streams.as_deref_mut());
             }
         }
         self.count = 0;
