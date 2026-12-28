@@ -218,7 +218,11 @@ impl Plugin for Ep {
                         engine.sostenuto(false);
                         engine.pitch_bend(0.0);
                     }
-                    123 => engine.note_off(channel, 0.0),
+                    123 => {
+                        engine.pedal(0.0);
+                        engine.sostenuto(false);
+                        engine.note_off(channel, 0.0);
+                    }
                     _ => {}
                 }
             }

@@ -98,6 +98,28 @@ fn midi_notes_and_the_sustain_pedal_work() {
 }
 
 #[test]
+fn wildcard_choke_and_cc120_cc123_release_sustained_notes() {
+    let midi = |a, b, c| Send::Midi { time: 0, data: [a, b, c] };
+    let cases = [
+        ("wildcard NOTE_CHOKE", Send::Choke { time: 0, id: -1, key: -1 }),
+        ("CC 120 All Sound Off", midi(0xb0, 120, 0)),
+        ("CC 123 All Notes Off", midi(0xb0, 123, 0)),
+    ];
+    for (label, panic_ev) in cases {
+        let mut h = harness();
+        // Hold sustain pedal, play key 48 (released under sustain) and key 52 (still held).
+        play(
+            &mut h,
+            &[midi(0xb0, 64, 127), Send::NoteOn { time: 0, id: 1, key: 48, velocity: 0.8 }, Send::NoteOn { time: 0, id: 2, key: 52, velocity: 0.8 }],
+            20,
+        );
+        assert!(loud(&play(&mut h, &[Send::NoteOff { time: 0, id: 1, key: 48 }], 40)[2560..]), "{label}: sustain holds notes");
+        let tail = play(&mut h, &[panic_ev], 250);
+        assert!(!loud(&tail[tail.len() - 6400..]), "{label}: must silence held and sustained notes");
+    }
+}
+
+#[test]
 fn the_audio_thread_never_allocates() {
     let mut h = harness();
     let mut out = [vec![0.0f32; 128], vec![0.0f32; 128]];
