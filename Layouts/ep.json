@@ -1,18 +1,100 @@
 {
  "format": "oscairn.layout",
- "version": 1,
+ "version": 2,
  "screen": {
   "mode": "full",
   "min": {
-   "width": 640,
-   "height": 340
+   "width": 960,
+   "height": 540
   },
   "grid": {
-   "columns": 16,
+   "columns": 12,
    "rows": 8
   }
  },
  "pages": [
+  {
+   "id": "overview",
+   "title": "Overview",
+   "elements": [
+    {
+     "element": "widget",
+     "label": "EP Overview",
+     "source": "widgets/ep-overview.slint",
+     "component": "EpOverview",
+     "api": 1,
+     "parameters": [
+      { "id": 1 }, { "id": 6 }, { "id": 5 }, { "id": 7 },
+      { "id": 8 }, { "id": 9 }, { "id": 10 }, { "id": 11 },
+      { "id": 19 }, { "id": 20 },
+      { "id": 14 }, { "id": 12 }, { "id": 13 }, { "id": 25 },
+      { "id": 15 }, { "id": 16 }, { "id": 17 }, { "id": 26 },
+      { "id": 2 },
+      { "id": 21 }, { "id": 22 }, { "id": 23 }, { "id": 24 },
+      { "id": 4 }
+     ],
+     "fallback": [
+      { "element": "knob", "label": "Bell", "parameter": { "id": 6 }, "place": { "x": 0, "y": 0, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Hardness", "parameter": { "id": 5 }, "place": { "x": 3, "y": 0, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Pickup Distance", "parameter": { "id": 8 }, "place": { "x": 6, "y": 0, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Pickup Symmetry", "parameter": { "id": 9 }, "place": { "x": 9, "y": 0, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Drive", "parameter": { "id": 14 }, "place": { "x": 0, "y": 2, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Tremolo Depth", "parameter": { "id": 15 }, "place": { "x": 3, "y": 2, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Tremolo Rate", "parameter": { "id": 16 }, "place": { "x": 6, "y": 2, "w": 3, "h": 2 } },
+      { "element": "knob", "label": "Level", "parameter": { "id": 2 }, "place": { "x": 9, "y": 2, "w": 3, "h": 2 } }
+     ],
+     "place": { "x": 0, "y": 0, "w": 12, "h": 6 }
+    },
+    {
+     "element": "knob",
+     "label": "Bell",
+     "parameter": { "id": 6 },
+     "place": { "x": 0, "y": 6, "w": 3, "h": 1 }
+    },
+    {
+     "element": "knob",
+     "label": "Hardness",
+     "parameter": { "id": 5 },
+     "place": { "x": 3, "y": 6, "w": 3, "h": 1 }
+    },
+    {
+     "element": "knob",
+     "label": "Drive",
+     "parameter": { "id": 14 },
+     "place": { "x": 6, "y": 6, "w": 3, "h": 1 }
+    },
+    {
+     "element": "knob",
+     "label": "Tremolo Depth",
+     "parameter": { "id": 15 },
+     "place": { "x": 9, "y": 6, "w": 3, "h": 1 }
+    },
+    {
+     "element": "list",
+     "label": "Type",
+     "parameter": { "id": 1 },
+     "place": { "x": 0, "y": 7, "w": 3, "h": 1 }
+    },
+    {
+     "element": "list",
+     "label": "Cabinet",
+     "parameter": { "id": 25 },
+     "place": { "x": 3, "y": 7, "w": 3, "h": 1 }
+    },
+    {
+     "element": "knob",
+     "label": "Tremolo Rate",
+     "parameter": { "id": 16 },
+     "place": { "x": 6, "y": 7, "w": 3, "h": 1 }
+    },
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": { "id": 2 },
+     "place": { "x": 9, "y": 7, "w": 3, "h": 1 }
+    }
+   ]
+  },
   {
    "id": "tone",
    "title": "Tone",
@@ -20,15 +102,8 @@
     {
      "element": "list",
      "label": "Type",
-     "parameter": {
-      "id": 1
-     },
-     "place": {
-      "x": 0,
-      "y": 0,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 1 },
+     "place": { "x": 0, "y": 0, "w": 6, "h": 1 }
     },
     {
      "element": "item-picker",
@@ -36,107 +111,50 @@
      "type": "org.oscairn.ep.model",
      "label": "Model",
      "maxVersion": 1,
-     "filter": {
-      "field": "type",
-      "param": 1
-     },
-     "place": {
-      "x": 8,
-      "y": 0,
-      "w": 8,
-      "h": 1
-     }
+     "filter": { "field": "type", "param": 1 },
+     "place": { "x": 6, "y": 0, "w": 6, "h": 1 }
     },
     {
      "element": "knob",
      "label": "Bell",
-     "parameter": {
-      "id": 6
-     },
-     "place": {
-      "x": 0,
-      "y": 1,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 6 },
+     "place": { "x": 0, "y": 1, "w": 3, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Hardness",
-     "parameter": {
-      "id": 5
-     },
-     "place": {
-      "x": 4,
-      "y": 1,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 5 },
+     "place": { "x": 3, "y": 1, "w": 3, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Decay",
-     "parameter": {
-      "id": 7
-     },
-     "place": {
-      "x": 8,
-      "y": 1,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 7 },
+     "place": { "x": 6, "y": 1, "w": 3, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Velocity",
-     "parameter": {
-      "id": 3
-     },
-     "place": {
-      "x": 12,
-      "y": 1,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 3 },
+     "place": { "x": 9, "y": 1, "w": 3, "h": 2 }
     },
     {
      "element": "slider",
      "label": "Level",
-     "parameter": {
-      "id": 2
-     },
-     "place": {
-      "x": 0,
-      "y": 3,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 2 },
+     "place": { "x": 0, "y": 3, "w": 6, "h": 1 }
     },
     {
      "element": "stepper",
      "label": "Polyphony",
-     "parameter": {
-      "id": 4
-     },
-     "place": {
-      "x": 8,
-      "y": 3,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 4 },
+     "place": { "x": 6, "y": 3, "w": 6, "h": 1 }
     },
     {
      "element": "stepper",
      "label": "Pitch Bend Range",
-     "parameter": {
-      "id": 18
-     },
-     "place": {
-      "x": 8,
-      "y": 4,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 18 },
+     "place": { "x": 6, "y": 4, "w": 6, "h": 1 }
     }
    ]
   },
@@ -147,41 +165,20 @@
     {
      "element": "knob",
      "label": "Distance",
-     "parameter": {
-      "id": 8
-     },
-     "place": {
-      "x": 0,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 8 },
+     "place": { "x": 0, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Symmetry",
-     "parameter": {
-      "id": 9
-     },
-     "place": {
-      "x": 4,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 9 },
+     "place": { "x": 4, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "list",
      "label": "Clavinet Pickup",
-     "parameter": {
-      "id": 19
-     },
-     "place": {
-      "x": 8,
-      "y": 0,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 19 },
+     "place": { "x": 8, "y": 0, "w": 4, "h": 1 }
     }
    ]
   },
@@ -192,41 +189,20 @@
     {
      "element": "knob",
      "label": "Damper",
-     "parameter": {
-      "id": 10
-     },
-     "place": {
-      "x": 0,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 10 },
+     "place": { "x": 0, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Key-Off Noise",
-     "parameter": {
-      "id": 11
-     },
-     "place": {
-      "x": 4,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 11 },
+     "place": { "x": 4, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Mute Bar",
-     "parameter": {
-      "id": 20
-     },
-     "place": {
-      "x": 8,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 20 },
+     "place": { "x": 8, "y": 0, "w": 4, "h": 2 }
     }
    ]
   },
@@ -237,158 +213,74 @@
     {
      "element": "knob",
      "label": "Drive",
-     "parameter": {
-      "id": 14
-     },
-     "place": {
-      "x": 0,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 14 },
+     "place": { "x": 0, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Bass",
-     "parameter": {
-      "id": 12
-     },
-     "place": {
-      "x": 4,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 12 },
+     "place": { "x": 4, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Treble",
-     "parameter": {
-      "id": 13
-     },
-     "place": {
-      "x": 8,
-      "y": 0,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 13 },
+     "place": { "x": 8, "y": 0, "w": 4, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Tremolo Depth",
-     "parameter": {
-      "id": 15
-     },
-     "place": {
-      "x": 0,
-      "y": 2,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 15 },
+     "place": { "x": 0, "y": 2, "w": 3, "h": 2 }
     },
     {
      "element": "knob",
      "label": "Tremolo Rate",
-     "parameter": {
-      "id": 16
-     },
-     "place": {
-      "x": 4,
-      "y": 2,
-      "w": 4,
-      "h": 2
-     }
+     "parameter": { "id": 16 },
+     "place": { "x": 3, "y": 2, "w": 3, "h": 2 }
     },
     {
      "element": "list",
      "label": "Tremolo Mode",
-     "parameter": {
-      "id": 17
-     },
-     "place": {
-      "x": 8,
-      "y": 2,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 17 },
+     "place": { "x": 6, "y": 2, "w": 6, "h": 1 }
     },
     {
      "element": "list",
      "label": "Tremolo Shape",
-     "parameter": {
-      "id": 26
-     },
-     "place": {
-      "x": 8,
-      "y": 3,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 26 },
+     "place": { "x": 6, "y": 3, "w": 6, "h": 1 }
     },
     {
      "element": "list",
      "label": "Rocker Brilliant",
-     "parameter": {
-      "id": 21
-     },
-     "place": {
-      "x": 0,
-      "y": 4,
-      "w": 4,
-      "h": 1
-     }
+     "parameter": { "id": 21 },
+     "place": { "x": 0, "y": 4, "w": 3, "h": 1 }
     },
     {
      "element": "list",
      "label": "Rocker Treble",
-     "parameter": {
-      "id": 22
-     },
-     "place": {
-      "x": 4,
-      "y": 4,
-      "w": 4,
-      "h": 1
-     }
+     "parameter": { "id": 22 },
+     "place": { "x": 3, "y": 4, "w": 3, "h": 1 }
     },
     {
      "element": "list",
      "label": "Rocker Medium",
-     "parameter": {
-      "id": 23
-     },
-     "place": {
-      "x": 8,
-      "y": 4,
-      "w": 4,
-      "h": 1
-     }
+     "parameter": { "id": 23 },
+     "place": { "x": 6, "y": 4, "w": 3, "h": 1 }
     },
     {
      "element": "list",
      "label": "Rocker Soft",
-     "parameter": {
-      "id": 24
-     },
-     "place": {
-      "x": 12,
-      "y": 4,
-      "w": 4,
-      "h": 1
-     }
+     "parameter": { "id": 24 },
+     "place": { "x": 9, "y": 4, "w": 3, "h": 1 }
     },
     {
      "element": "list",
      "label": "Cabinet",
-     "parameter": {
-      "id": 25
-     },
-     "place": {
-      "x": 0,
-      "y": 5,
-      "w": 8,
-      "h": 1
-     }
+     "parameter": { "id": 25 },
+     "place": { "x": 0, "y": 5, "w": 6, "h": 1 }
     }
    ]
   }

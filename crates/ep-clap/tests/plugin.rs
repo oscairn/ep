@@ -579,20 +579,38 @@ fn read(path: &str) -> String {
 /// By the host's own reader, which is what refuses a layout at install.
 #[test]
 fn the_layout_passes_the_hosts_check_and_shows_every_parameter() {
-    let text = read("Layouts/ep.json");
     let of = |p: &Param| oscairn_layout::Param { id: p.id, name: p.name.into(), module: p.module.into(), stepped: p.is_stepped(), ..Default::default() };
     let params: Vec<_> = Ep::PARAMS.iter().map(of).collect();
-    oscairn_layout::check(text.as_bytes(), "ep.json", &params).unwrap();
-    let layout: Value = serde_json::from_str(&text).unwrap();
-    assert!(layout["screen"]["min"]["width"].as_u64() <= Some(640) && layout["screen"]["min"]["height"].as_u64() <= Some(340));
-    let elements: Vec<&Value> = layout["pages"].as_array().unwrap().iter().flat_map(|p| p["elements"].as_array().unwrap()).collect();
-    let mut shown: Vec<u64> = elements.iter().filter_map(|e| e["parameter"]["id"].as_u64()).collect();
-    shown.sort_unstable();
-    assert_eq!(shown, Ep::PARAMS.iter().map(|p| u64::from(p.id)).collect::<Vec<_>>(), "each parameter once");
-    let pickers: Vec<_> = elements.iter().filter(|e| e["element"] == "item-picker").collect();
-    assert_eq!(pickers.len(), 1);
-    assert_eq!((&pickers[0]["id"], &pickers[0]["type"], &pickers[0]["maxVersion"]), (&json!(PICKER), &json!(item::TYPE), &json!(item::VERSION)));
-    assert_eq!(pickers[0]["filter"], json!({ "field": "type", "param": TYPE_PARAM }));
+    let expected: Vec<u64> = Ep::PARAMS.iter().map(|p| u64::from(p.id)).collect();
+    for (file, max_w, max_h) in [("Layouts/ep.json", 960u64, 540u64), ("Layouts/ep-compact.json", 640u64, 340u64)] {
+        let text = read(file);
+        oscairn_layout::check(text.as_bytes(), file, &params).unwrap();
+        let layout: Value = serde_json::from_str(&text).unwrap();
+        assert!(layout["screen"]["min"]["width"].as_u64() <= Some(max_w) && layout["screen"]["min"]["height"].as_u64() <= Some(max_h), "{file}");
+        let pages = layout["pages"].as_array().unwrap();
+        let elements: Vec<&Value> = pages.iter().flat_map(|p| p["elements"].as_array().unwrap()).collect();
+        let mut shown: Vec<u64> = elements.iter().filter_map(|e| e["parameter"]["id"].as_u64()).collect();
+        shown.sort_unstable();
+        shown.dedup();
+        assert_eq!(shown, expected, "{file}: every parameter shown");
+        let pickers: Vec<_> = elements.iter().filter(|e| e["element"] == "item-picker").collect();
+        assert_eq!(pickers.len(), 1, "{file}");
+        assert_eq!((&pickers[0]["id"], &pickers[0]["type"], &pickers[0]["maxVersion"]), (&json!(PICKER), &json!(item::TYPE), &json!(item::VERSION)));
+        assert_eq!(pickers[0]["filter"], json!({ "field": "type", "param": TYPE_PARAM }));
+        for w in elements.iter().filter(|e| e["element"] == "widget") {
+            let src = w["source"].as_str().expect("widget source");
+            let full = Path::new(ROOT).join("Layouts").join(src);
+            let bytes = std::fs::metadata(&full).unwrap_or_else(|e| panic!("{full:?}: {e}")).len();
+            assert!(bytes <= 16_384, "{src} is {bytes} bytes (> 16384)");
+        }
+    }
+    for entry in std::fs::read_dir(Path::new(ROOT).join("Layouts/widgets")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("slint") {
+            let bytes = std::fs::metadata(&p).unwrap().len();
+            assert!(bytes <= 16_384, "{p:?} is {bytes} bytes (> 16384)");
+        }
+    }
 }
 
 #[test]

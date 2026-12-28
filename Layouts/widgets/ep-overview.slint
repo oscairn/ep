@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Interactive EP Overview (widget API 1): Resonator & Pickup -> Preamp & Cabinet -> Optical Tremolo -> Damper & Out.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+import { Arrow, Drag, Bar, BiBar, Kv, RockerRow, ResPlot, CabPlot, TremPlot, EnvPlot } from "ep-parts.slint";
+
+export component EpOverview inherits OscairnWidget {
+    // 0:Type 1:Bell 2:Hard 3:Decay 4:Dist 5:Sym 6:Damp 7:Noise 8:ClavPk 9:Mute
+    // 10:Drive 11:Bass 12:Treb 13:Cab 14:TDepth 15:TRate 16:TMode 17:TShape 18:Level
+    // 19:Bri 20:Trb 21:Med 22:Sft 23:Poly
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <[int]> steps;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0.01, y: 0.06, w: 0.28, h: 0.44, label: "Bell", kind: "value", index: 1 },
+        { x: 0.01, y: 0.50, w: 0.28, h: 0.44, label: "Pickup Distance", kind: "value", index: 4 },
+        { x: 0.31, y: 0.06, w: 0.29, h: 0.88, label: "Drive", kind: "value", index: 10 },
+        { x: 0.62, y: 0.06, w: 0.21, h: 0.88, label: "Tremolo Depth", kind: "value", index: 14 },
+        { x: 0.85, y: 0.06, w: 0.14, h: 0.88, label: "Level", kind: "value", index: 18 }
+    ];
+    callback select(int); callback begin(int); callback set(int, float); callback end(int);
+
+    property <bool> compact: root.width < 700px || root.height < 270px;
+    property <bool> tight: root.width < 460px || root.height < 185px;
+    property <length> pad: compact ? 6px : 10px;
+    property <length> top: pad + (compact ? 0px : 24px);
+    property <length> bh: max(80px, root.height - top - pad);
+    property <length> bw: max(200px, root.width - 2 * pad);
+    property <length> ag: compact ? 10px : 16px;
+    property <length> uw: max(160px, bw - 3 * ag);
+    property <length> f1: tight ? max(9px, Theme.small * 0.76) : (compact ? max(10px, Theme.small * 0.84) : Theme.small * 0.92);
+    property <length> f0: tight ? max(8px, Theme.small * 0.66) : (compact ? max(9px, Theme.small * 0.74) : Theme.small * 0.80);
+
+    property <length> w0: uw * 0.285; property <length> x0: pad;
+    property <length> w1: uw * 0.305; property <length> x1: x0 + w0 + ag;
+    property <length> w2: uw * 0.235; property <length> x2: x1 + w1 + ag;
+    property <length> w3: uw * 0.175; property <length> x3: x2 + w2 + ag;
+
+    property <int> kind: root.values[0] < 0.25 ? 0 : (root.values[0] < 0.75 ? 1 : 2);
+    property <bool> is-clav: kind == 2;
+    property <bool> any-rocker: root.values[19] > 0.5 || root.values[20] > 0.5 || root.values[21] > 0.5 || root.values[22] > 0.5;
+    property <bool> show-clav: is-clav || any-rocker || root.values[9] > 0.01;
+    property <int> cab-raw: Math.round(root.values[13] * 5.0);
+    property <int> cab: cab-raw == 0 ? (kind == 0 ? 1 : (kind == 1 ? 3 : 4)) : (cab-raw == 1 ? 0 : cab-raw - 1);
+    property <int> tr-raw: Math.round(root.values[17] * 5.0);
+    property <int> tr-shape: tr-raw == 0 ? (kind == 1 ? 1 : 0) : tr-raw - 1;
+    property <int> clav-pk: Math.round(root.values[8] * 3.0);
+
+    property <color> c-res: Theme.accent;
+    property <color> c-cab: Theme.operators[1];
+    property <color> c-tr: Theme.operators[4];
+    property <color> c-tr2: Theme.positive;
+    property <color> c-out: Theme.positive;
+
+    Rectangle { width: 100%; height: 100%; background: Theme.background; border-radius: Theme.radius; border-width: Theme.hair; border-color: Theme.border.with-alpha(0.6); }
+
+    // Desktop status strip
+    Rectangle {
+        visible: !root.compact; x: root.pad; y: 4px; width: root.bw; height: 20px;
+        Rectangle {
+            x: 0; y: 1px; width: 104px; height: 18px; background: Theme.accent; border-radius: 3px;
+            Text { width: 100%; height: 100%; text: "org.oscairn.ep"; color: Theme.on-accent; font-size: root.f0; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Rectangle {
+            x: 112px; y: 1px; width: 156px; height: 18px; background: Theme.positive.with-alpha(0.18); border-width: Theme.hair; border-color: Theme.positive.with-alpha(0.5); border-radius: 3px;
+            Text { width: 100%; height: 100%; text: root.texts[0] + " · Poly " + root.texts[23]; color: Theme.positive; font-size: root.f0; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Rectangle {
+            visible: root.show-clav; x: 276px; y: 1px; width: 156px; height: 18px; background: root.c-cab.with-alpha(0.16); border-width: Theme.hair; border-color: root.c-cab.with-alpha(0.5); border-radius: 3px;
+            Text { width: 100%; height: 100%; text: "D6 " + root.texts[8] + " · Mute " + root.texts[9]; color: root.c-cab; font-size: root.f0; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Text { x: parent.width - 180px; width: 180px; height: 20px; text: "Drag any block to adjust"; color: Theme.muted; font-size: root.f0; horizontal-alignment: right; vertical-alignment: center; }
+    }
+
+    // Stage 1: Resonator & Pickup
+    Rectangle {
+        property <length> sp: root.compact ? 6px : 8px;
+        property <length> ft: root.compact ? 64px : 98px;
+        x: root.x0; y: root.top; width: root.w0; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: (root.focused == 0 || root.focused == 1) ? Theme.stroke : Theme.hair;
+        border-color: (root.focused == 0 || root.focused == 1) ? Theme.focus : root.c-res.with-alpha(0.75);
+        Text { x: sp; y: 3px; width: parent.width * 0.62; height: root.f0 + 5px; text: root.kind == 0 ? "TINE & PICKUP" : (root.kind == 1 ? "REED & PICKUP" : "CLAVINET D6"); color: root.c-res; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+        Text { x: parent.width * 0.60; y: 3px; width: parent.width * 0.40 - sp; height: root.f0 + 5px; text: root.is-clav ? root.texts[8] : root.texts[0]; color: Theme.muted; font-size: root.f0; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+        ResPlot {
+            x: sp; y: 21px; width: max(40px, root.w0 - 2 * sp); height: max(36px, root.bh - ft - 22px);
+            kind: root.kind; is-clav: root.is-clav; clav-pk: root.clav-pk;
+            bell: root.values[1]; hard: root.values[2]; dist: root.values[4]; sym: root.values[5]; mute: root.values[9];
+            c-res: root.c-res; c-ham: root.c-cab; c-warn: Theme.operators[3];
+            bg: Theme.background; raised: Theme.raised; brd: Theme.border.with-alpha(0.5); muted: Theme.muted;
+        }
+        Kv { x: sp; y: root.bh - ft + 3px; width: root.w0 - 2 * sp; height: root.f0 + 3px; k: "Bell"; v: root.texts[1]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - ft + (root.compact ? 17px : 20px); width: root.w0 - 2 * sp; height: 4px; val: root.values[1]; fill: root.c-res; track: Theme.raised; }
+        Kv { x: sp; y: root.bh - ft + (root.compact ? 25px : 30px); width: root.w0 - 2 * sp; height: root.f0 + 3px; k: "Hardness"; v: root.texts[2]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - ft + (root.compact ? 39px : 47px); width: root.w0 - 2 * sp; height: 4px; val: root.values[2]; fill: root.c-cab; track: Theme.raised; }
+        Kv { x: sp; y: root.bh - (root.compact ? 18px : 40px); width: root.w0 - 2 * sp; height: root.f0 + 3px; k: root.is-clav ? "Mute" : "Pickup"; v: root.is-clav ? root.texts[9] : root.texts[4]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - (root.compact ? 5px : 23px); width: root.w0 - 2 * sp; height: 4px; val: root.is-clav ? root.values[9] : (1.0 - root.values[4]); fill: root.c-res; track: Theme.raised; }
+        Kv { visible: !root.compact; x: sp; y: root.bh - 17px; width: root.w0 - 2 * sp; height: root.f0 + 2px; k: "Symmetry"; v: root.texts[5]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 400; }
+        Rectangle { x: 0; y: 0; width: parent.width; height: parent.height * 0.5; Drag { val: root.values[1]; hit => { root.select(0); root.begin(1); } moved-to(v) => { root.set(1, v); } done => { root.end(1); } } }
+        Rectangle { x: 0; y: parent.height * 0.5; width: parent.width; height: parent.height * 0.5; Drag { val: root.values[4]; hit => { root.select(1); root.begin(4); } moved-to(v) => { root.set(4, v); } done => { root.end(4); } } }
+    }
+
+    Arrow { lx: root.x0 + root.w0 + 2px; ly: root.top + root.bh * 0.5; lw: root.ag - 4px; ink: Theme.muted; }
+
+    // Stage 2: Preamp & Cabinet + Clavinet Rocker EQ
+    Rectangle {
+        property <length> sp: root.compact ? 6px : 8px;
+        property <length> rk: root.compact ? 18px : 22px;
+        property <length> ft: root.compact ? 64px : 94px;
+        x: root.x1; y: root.top; width: root.w1; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: root.focused == 2 ? Theme.stroke : Theme.hair;
+        border-color: root.focused == 2 ? Theme.focus : root.c-cab.with-alpha(0.75);
+        Text { x: sp; y: 3px; width: parent.width * 0.48; height: root.f0 + 5px; text: "PREAMP & CAB"; color: root.c-cab; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+        Text { x: parent.width * 0.46; y: 3px; width: parent.width * 0.54 - sp; height: root.f0 + 5px; text: root.texts[13]; color: Theme.muted; font-size: root.f0; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+        CabPlot {
+            x: sp; y: 21px; width: max(40px, root.w1 - 2 * sp); height: max(32px, root.bh - ft - rk - 26px);
+            cab: root.cab; bass: root.values[11]; treb: root.values[12]; drive: root.values[10];
+            c-cab: root.c-cab; c-drv: root.c-res; bg: Theme.background; brd: Theme.border.with-alpha(0.5);
+        }
+        RockerRow {
+            x: sp; y: root.bh - ft - rk - 2px; width: root.w1 - 2 * sp; height: rk - 2px;
+            bri: root.values[19] > 0.5; trb: root.values[20] > 0.5; med: root.values[21] > 0.5; sft: root.values[22] > 0.5;
+            accent: root.c-res; bg: Theme.background; muted: Theme.muted; brd: Theme.border.with-alpha(0.45); fs: root.f0;
+        }
+        Kv { x: sp; y: root.bh - ft + 3px; width: root.w1 - 2 * sp; height: root.f0 + 3px; k: "Drive"; v: root.texts[10]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - ft + (root.compact ? 17px : 20px); width: root.w1 - 2 * sp; height: 4px; val: root.values[10]; fill: root.c-res; track: Theme.raised; }
+        Kv { x: sp; y: root.bh - ft + (root.compact ? 25px : 30px); width: root.w1 - 2 * sp; height: root.f0 + 3px; k: "Bass"; v: root.texts[11]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        BiBar { x: sp; y: root.bh - ft + (root.compact ? 39px : 47px); width: root.w1 - 2 * sp; height: 4px; val: root.values[11]; fill: root.c-cab; track: Theme.raised; mid: Theme.border; }
+        Kv { x: sp; y: root.bh - (root.compact ? 18px : 34px); width: root.w1 - 2 * sp; height: root.f0 + 3px; k: "Treble"; v: root.texts[12]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        BiBar { x: sp; y: root.bh - (root.compact ? 5px : 17px); width: root.w1 - 2 * sp; height: 4px; val: root.values[12]; fill: root.c-cab; track: Theme.raised; mid: Theme.border; }
+        Drag { val: root.values[10]; hit => { root.select(2); root.begin(10); } moved-to(v) => { root.set(10, v); } done => { root.end(10); } }
+    }
+
+    Arrow { lx: root.x1 + root.w1 + 2px; ly: root.top + root.bh * 0.5; lw: root.ag - 4px; ink: Theme.muted; }
+
+    // Stage 3: Optical Tremolo
+    Rectangle {
+        property <length> sp: root.compact ? 5px : 7px;
+        property <length> ft: root.compact ? 48px : 68px;
+        x: root.x2; y: root.top; width: root.w2; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: root.focused == 3 ? Theme.stroke : Theme.hair;
+        border-color: root.focused == 3 ? Theme.focus : root.c-tr.with-alpha(0.75);
+        Text { x: sp; y: 3px; width: parent.width * 0.52; height: root.f0 + 5px; text: "TREMOLO"; color: root.c-tr; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+        Text { x: parent.width * 0.48; y: 3px; width: parent.width * 0.52 - sp; height: root.f0 + 5px; text: root.texts[16]; color: Theme.muted; font-size: root.f0; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+        TremPlot {
+            x: sp; y: 21px; width: max(28px, root.w2 - 2 * sp); height: max(32px, root.bh - ft - 22px);
+            shape: root.tr-shape; depth: root.values[14]; rate: root.values[15]; stereo: root.values[16] >= 0.5;
+            label: root.texts[17]; fs: root.f0; stroke: Theme.stroke;
+            c1: root.c-tr; c2: root.c-tr2; bg: Theme.background; brd: Theme.border.with-alpha(0.5); muted: Theme.muted;
+        }
+        Kv { x: sp; y: root.bh - ft + 4px; width: root.w2 - 2 * sp; height: root.f0 + 3px; k: "Depth"; v: root.texts[14]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - ft + (root.compact ? 18px : 22px); width: root.w2 - 2 * sp; height: 4px; val: root.values[14]; fill: root.c-tr; track: Theme.raised; }
+        Kv { x: sp; y: root.bh - (root.compact ? 22px : 32px); width: root.w2 - 2 * sp; height: root.f0 + 3px; k: "Rate"; v: root.texts[15]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: sp; y: root.bh - (root.compact ? 8px : 14px); width: root.w2 - 2 * sp; height: 4px; val: root.values[15]; fill: root.c-tr2; track: Theme.raised; }
+        Drag { val: root.values[14]; hit => { root.select(3); root.begin(14); } moved-to(v) => { root.set(14, v); } done => { root.end(14); } }
+    }
+
+    Arrow { lx: root.x2 + root.w2 + 2px; ly: root.top + root.bh * 0.5; lw: root.ag - 4px; ink: Theme.muted; }
+
+    // Stage 4: Damper & Out
+    Rectangle {
+        property <length> ap: root.compact ? 5px : 7px;
+        property <length> ft: root.compact ? 48px : 76px;
+        x: root.x3; y: root.top; width: root.w3; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: root.focused == 4 ? Theme.stroke : Theme.hair;
+        border-color: root.focused == 4 ? Theme.focus : root.c-out.with-alpha(0.75);
+        Text { x: 4px; y: 3px; width: root.w3 - 8px; height: root.f0 + 5px; text: root.tight ? "OUT" : "DAMPER & OUT"; color: root.c-out; font-size: root.f0; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        EnvPlot {
+            x: ap; y: 21px; width: max(20px, root.w3 - 2 * ap); height: max(28px, root.bh - ft - 22px);
+            decay: root.values[3]; damp: root.values[6]; noise: root.values[7];
+            stroke: Theme.stroke; c-out: root.c-out; c-noise: root.c-cab; bg: Theme.background; brd: Theme.border.with-alpha(0.5);
+        }
+        Kv { x: ap; y: root.bh - ft + 4px; width: root.w3 - 2 * ap; height: root.f1 + 3px; k: "Lvl"; v: root.texts[18]; kc: Theme.muted; vc: Theme.ink; fs: root.f1; }
+        Bar { x: ap; y: root.bh - ft + (root.compact ? 20px : 24px); width: root.w3 - 2 * ap; height: 5px; val: root.values[18]; fill: root.c-out; track: Theme.raised; }
+        Kv { x: ap; y: root.bh - (root.compact ? 19px : 40px); width: root.w3 - 2 * ap; height: root.f0 + 3px; k: "Decay"; v: root.texts[3]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; vw: 500; }
+        Kv { visible: !root.compact; x: ap; y: root.bh - 22px; width: root.w3 - 2 * ap; height: root.f0 + 3px; k: "Damp"; v: root.texts[6]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 400; }
+        Drag { val: root.values[18]; hit => { root.select(4); root.begin(18); } moved-to(v) => { root.set(18, v); } done => { root.end(18); } }
+    }
+}

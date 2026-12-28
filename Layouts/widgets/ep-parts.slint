@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Shared primitives and plot components for EP widgets.
+export component Seg {
+    in property <length> ax; in property <length> ay;
+    in property <length> bx; in property <length> by;
+    in property <length> thick; in property <color> ink;
+    property <length> pad: ceil(thick / 2px) * 1px;
+    property <length> miny: min(ay, by) - pad;
+    property <length> w: max(1px, bx - ax + 2 * pad);
+    property <length> h: max(1px, abs(by - ay) + 2 * pad);
+    property <bool> flat: abs(by - ay) < 0.5px;
+    x: ax - pad; y: miny; width: w; height: h;
+    Rectangle { visible: flat; x: pad; y: (ay + by) / 2 - miny - thick / 2; width: max(1px, bx - ax); height: thick; background: ink; }
+    Path {
+        visible: !flat; width: w; height: h; stroke: ink; stroke-width: thick; fit: preserve;
+        MoveTo { x: pad / 1px; y: (ay - miny) / 1px; }
+        LineTo { x: (bx - ax + pad) / 1px; y: (by - miny) / 1px; }
+    }
+}
+
+export component Arrow {
+    in property <length> lx; in property <length> ly; in property <length> lw; in property <color> ink;
+    x: lx; y: ly - 4px; width: max(6px, lw); height: 8px;
+    Rectangle { x: 0; y: 3px; width: max(1px, parent.width - 4px); height: 2px; background: ink; }
+    Path {
+        x: max(0px, parent.width - 6px); y: 0; width: 6px; height: 8px; fill: ink;
+        viewbox-width: 6; viewbox-height: 8;
+        MoveTo { x: 0; y: 1; } LineTo { x: 6; y: 4; } LineTo { x: 0; y: 7; } Close {}
+    }
+}
+
+export component Drag {
+    in property <float> val;
+    callback hit(); callback moved-to(float); callback done();
+    property <float> v0;
+    TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { v0 = root.val; root.hit(); }
+            else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.done(); }
+        }
+        moved => { root.moved-to(max(0, min(1, v0 + (self.mouse-x - self.pressed-x) / max(36px, parent.width)))); }
+    }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> val; in property <color> fill; in property <color> track;
+    background: track; border-radius: self.height / 2; clip: true;
+    Rectangle { x: 0; y: 0; width: parent.width * max(0, min(1, root.val)); height: 100%; background: root.fill; border-radius: parent.border-radius; }
+}
+
+export component BiBar inherits Rectangle {
+    in property <float> val; in property <color> fill; in property <color> track; in property <color> mid;
+    property <float> d: max(-0.5, min(0.5, root.val - 0.5));
+    background: track; border-radius: self.height / 2; clip: true;
+    Rectangle { x: d >= 0 ? parent.width * 0.5 : parent.width * (0.5 + d); y: 0; width: parent.width * abs(d); height: 100%; background: root.fill; }
+    Rectangle { x: parent.width * 0.5 - 0.5px; y: 0; width: 1px; height: 100%; background: root.mid; }
+}
+
+export component Kv inherits Rectangle {
+    in property <string> k; in property <string> v;
+    in property <color> kc; in property <color> vc;
+    in property <length> fs; in property <int> vw: 700;
+    Text { x: 0; width: parent.width * 0.48; height: 100%; text: root.k; color: root.kc; font-size: root.fs; vertical-alignment: center; }
+    Text { x: parent.width * 0.38; width: parent.width * 0.62; height: 100%; text: root.v; color: root.vc; font-size: root.fs; font-weight: root.vw; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+export component RockerPill inherits Rectangle {
+    in property <string> label; in property <bool> active;
+    in property <color> on-bg; in property <color> on-fg;
+    in property <color> off-bg; in property <color> off-fg; in property <color> brd;
+    in property <length> fs;
+    background: active ? on-bg : off-bg; border-radius: 2px; border-width: 1px;
+    border-color: active ? on-fg.with-alpha(0.7) : brd;
+    Text { width: 100%; height: 100%; text: root.label; color: active ? on-fg : off-fg; font-size: root.fs; font-weight: active ? 700 : 500; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+export component ResPlot inherits Rectangle {
+    in property <int> kind; in property <bool> is-clav; in property <int> clav-pk;
+    in property <float> bell; in property <float> hard; in property <float> dist; in property <float> sym; in property <float> mute;
+    in property <color> c-res; in property <color> c-ham; in property <color> c-warn;
+    in property <color> bg; in property <color> raised; in property <color> brd; in property <color> muted;
+    property <length> mid: self.height * 0.48;
+    property <length> tip-x: self.width * (is-clav ? 0.86 : 0.64);
+    property <length> pk-x: tip-x + 5px + dist * (self.width * 0.20);
+    property <length> pk-y: mid + (sym - 0.5) * (self.height * 0.44);
+    property <length> amp: (3px + bell * 8px) * (0.65 + hard * 0.45);
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Rectangle { x: 0; y: root.mid; width: parent.width; height: 1px; background: brd.with-alpha(0.5); }
+    Rectangle { x: 4px; y: root.mid - 12px; width: 7px; height: 24px; border-radius: 2px; background: raised; border-width: 1px; border-color: brd; }
+    Seg { ax: 11px; ay: root.mid; bx: root.tip-x; by: root.mid - root.amp; thick: 1.2px; ink: c-res.with-alpha(0.38 + bell * 0.45); }
+    Seg { ax: 11px; ay: root.mid; bx: root.tip-x; by: root.mid + root.amp; thick: 1.2px; ink: c-res.with-alpha(0.38 + bell * 0.45); }
+    Rectangle { x: 11px; y: root.mid - (kind == 1 ? 2.5px : 1.5px); width: max(8px, root.tip-x - 11px); height: kind == 1 ? 5px : 3px; border-radius: 1.5px; background: c-res; }
+    Rectangle { visible: kind == 0; x: 14px; y: root.mid - 13px; width: max(8px, root.tip-x - 22px); height: 3px; border-radius: 1.5px; background: muted.with-alpha(0.45); }
+    Rectangle { x: parent.width * (0.26 + hard * 0.10); y: root.mid + 8px - hard * 4px; width: 9px; height: 11px; border-radius: 2px; background: c-ham.with-alpha(0.45 + hard * 0.55); border-width: 1px; border-color: c-ham; }
+    Rectangle { visible: !is-clav; x: min(parent.width - 16px, root.pk-x); y: max(4px, min(parent.height - 18px, root.pk-y - 7px)); width: 12px; height: 14px; border-radius: 2px; background: c-res.with-alpha(0.25 + (1.0 - dist) * 0.65); border-width: 1.5px; border-color: c-res; }
+    Rectangle { visible: !is-clav; x: root.tip-x + 2px; y: root.mid - 2px; width: max(2px, min(parent.width - 18px, root.pk-x) - root.tip-x - 3px); height: 4px; border-radius: 2px; background: c-res.with-alpha((1.0 - dist) * 0.55); }
+    Rectangle { visible: is-clav; x: parent.width * 0.36; y: root.mid - 16px; width: 16px; height: 8px; border-radius: 2px; background: (clav-pk == 0 || clav-pk == 2 || clav-pk == 3) ? c-res : raised; border-width: 1px; border-color: c-res.with-alpha(0.7); }
+    Rectangle { visible: is-clav; x: parent.width * 0.62; y: root.mid + 8px; width: 16px; height: 8px; border-radius: 2px; background: (clav-pk == 0 || clav-pk == 1 || clav-pk == 2) ? c-ham : raised; border-width: 1px; border-color: c-ham.with-alpha(0.7); }
+    Rectangle { visible: is-clav; x: parent.width * 0.76; y: 3px; width: 10px; height: max(4px, (root.mid - 3px) * mute); border-radius: 2px; background: c-warn.with-alpha(0.75); }
+}
+
+export component CabPlot inherits Rectangle {
+    in property <int> cab; in property <float> bass; in property <float> treb; in property <float> drive;
+    in property <color> c-cab; in property <color> c-drv; in property <color> bg; in property <color> brd;
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Rectangle { x: 0; y: parent.height * 0.48; width: parent.width; height: 1px; background: brd; }
+    for i in 16: Rectangle {
+        property <float> u: (i + 0.5) / 16.0;
+        property <float> hp: root.cab == 0 ? 0.0 : (root.cab == 3 ? (u < 0.22 ? (0.22 - u) * 1.8 : 0.0) : (u < 0.12 ? (0.12 - u) * 1.6 : 0.0));
+        property <float> lp: root.cab == 0 ? 0.0 : (root.cab == 3 ? (u > 0.62 ? (u - 0.62) * 1.3 : 0.0) : (root.cab == 1 ? (u > 0.72 ? (u - 0.72) * 1.3 : 0.0) : (u > 0.84 ? (u - 0.84) * 1.2 : 0.0)));
+        property <float> body: root.cab == 1 ? 0.14 * Math.exp(-Math.pow((u - 0.22) / 0.12, 2)) : 0.0;
+        property <float> mid: (root.cab == 1 ? -0.10 : (root.cab == 2 ? -0.18 : (root.cab == 3 ? 0.26 : 0.0))) * Math.exp(-Math.pow((u - 0.48) / 0.14, 2));
+        property <float> pres: (root.cab == 1 ? 0.09 : (root.cab == 2 ? 0.16 : (root.cab == 4 ? 0.22 : 0.0))) * Math.exp(-Math.pow((u - 0.74) / 0.13, 2));
+        property <float> bs: (root.bass - 0.5) * 0.44 * max(0.0, 1.0 - u * 2.1);
+        property <float> tr: (root.treb - 0.5) * 0.44 * max(0.0, u * 2.1 - 1.1);
+        property <float> lv: max(0.06, min(0.94, 0.52 - hp - lp + body + mid + pres + bs + tr + root.drive * 0.08));
+        x: parent.width * i / 16; y: parent.height * (1.0 - lv); width: max(2px, parent.width / 16 + 0.5px); height: parent.height * lv;
+        background: root.c-cab.with-alpha(0.18 + root.drive * 0.22);
+        Rectangle { x: 0; y: 0; width: parent.width; height: 2px; background: root.drive > 0.35 ? root.c-drv : root.c-cab; }
+    }
+}
+
+export component TremPlot inherits Rectangle {
+    in property <int> shape; in property <float> depth; in property <float> rate; in property <bool> stereo;
+    in property <string> label; in property <length> fs; in property <length> stroke;
+    in property <color> c1; in property <color> c2; in property <color> bg; in property <color> brd; in property <color> muted;
+    property <float> cyc: 1.2 + root.rate * 1.4;
+    property <float> dep: max(0.08, root.depth);
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Rectangle { x: 0; y: parent.height * 0.5; width: parent.width; height: 1px; background: brd; }
+    for k in 20: Seg {
+        property <float> t0: k / 20.0 * root.cyc; property <float> t1: (k + 1) / 20.0 * root.cyc;
+        property <float> p0: t0 - Math.floor(t0); property <float> p1: t1 - Math.floor(t1);
+        property <float> s0: root.shape == 4 ? (Math.sin(p0 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p0 < 0.5 ? 2.0 * p0 : 2.0 * (1.0 - p0)) : (root.shape == 1 ? (p0 < 0.42 ? p0 / 0.42 : (1.0 - p0) / 0.58) : (0.5 + 0.5 * Math.sin(p0 * 360deg))));
+        property <float> s1: root.shape == 4 ? (Math.sin(p1 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p1 < 0.5 ? 2.0 * p1 : 2.0 * (1.0 - p1)) : (root.shape == 1 ? (p1 < 0.42 ? p1 / 0.42 : (1.0 - p1) / 0.58) : (0.5 + 0.5 * Math.sin(p1 * 360deg))));
+        ax: parent.width * k / 20.0; ay: parent.height * (0.14 + (1.0 - s0) * root.dep * 0.72);
+        bx: parent.width * (k + 1) / 20.0; by: parent.height * (0.14 + (1.0 - s1) * root.dep * 0.72);
+        thick: root.stroke; ink: root.c1;
+    }
+    for k in 20: Seg {
+        visible: root.stereo;
+        property <float> t0: k / 20.0 * root.cyc + 0.5; property <float> t1: (k + 1) / 20.0 * root.cyc + 0.5;
+        property <float> p0: t0 - Math.floor(t0); property <float> p1: t1 - Math.floor(t1);
+        property <float> s0: root.shape == 4 ? (Math.sin(p0 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p0 < 0.5 ? 2.0 * p0 : 2.0 * (1.0 - p0)) : (root.shape == 1 ? (p0 < 0.42 ? p0 / 0.42 : (1.0 - p0) / 0.58) : (0.5 + 0.5 * Math.sin(p0 * 360deg))));
+        property <float> s1: root.shape == 4 ? (Math.sin(p1 * 360deg) >= 0 ? 1.0 : 0.0) : (root.shape == 3 ? (p1 < 0.5 ? 2.0 * p1 : 2.0 * (1.0 - p1)) : (root.shape == 1 ? (p1 < 0.42 ? p1 / 0.42 : (1.0 - p1) / 0.58) : (0.5 + 0.5 * Math.sin(p1 * 360deg))));
+        ax: parent.width * k / 20.0; ay: parent.height * (0.14 + (1.0 - s0) * root.dep * 0.72);
+        bx: parent.width * (k + 1) / 20.0; by: parent.height * (0.14 + (1.0 - s1) * root.dep * 0.72);
+        thick: 1.5px; ink: root.c2.with-alpha(0.75);
+    }
+    Text { x: 4px; y: parent.height - root.fs - 4px; width: parent.width - 8px; height: root.fs + 3px; text: root.label; color: root.muted; font-size: root.fs; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+export component EnvPlot inherits Rectangle {
+    in property <float> decay; in property <float> damp; in property <float> noise;
+    in property <length> stroke; in property <color> c-out; in property <color> c-noise; in property <color> bg; in property <color> brd;
+    property <length> k1: self.width * (0.34 + decay * 0.34);
+    property <length> r1: min(self.width - 3px, k1 + self.width * (0.08 + (1.0 - damp) * 0.24));
+    property <length> n-h: 3px + noise * (self.height * 0.26);
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Seg { ax: 3px; ay: parent.height - 3px; bx: 7px; by: 5px; thick: stroke; ink: c-out; }
+    Seg { ax: 7px; ay: 5px; bx: root.k1; by: parent.height * (0.58 - decay * 0.28); thick: stroke; ink: c-out; }
+    Seg { ax: root.k1; ay: parent.height * (0.58 - decay * 0.28); bx: root.r1; by: parent.height - 3px; thick: stroke; ink: c-out; }
+    Rectangle { visible: noise > 0.02; x: root.k1 - 1px; y: parent.height - root.n-h - 2px; width: 2px; height: root.n-h; background: c-noise.with-alpha(0.8); }
+}
+
+export component RockerRow inherits Rectangle {
+    in property <bool> bri; in property <bool> trb; in property <bool> med; in property <bool> sft;
+    in property <color> accent; in property <color> bg; in property <color> muted; in property <color> brd; in property <length> fs;
+    property <length> rw: (self.width - 9px) / 4;
+    RockerPill { x: 0; y: 0; width: root.rw; height: 100%; label: "BRI"; active: root.bri; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
+    RockerPill { x: root.rw + 3px; y: 0; width: root.rw; height: 100%; label: "TRB"; active: root.trb; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
+    RockerPill { x: 2 * (root.rw + 3px); y: 0; width: root.rw; height: 100%; label: "MED"; active: root.med; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
+    RockerPill { x: 3 * (root.rw + 3px); y: 0; width: root.rw; height: 100%; label: "SFT"; active: root.sft; on-bg: accent.with-alpha(0.24); on-fg: accent; off-bg: bg; off-fg: muted.with-alpha(0.65); brd: brd; fs: fs; }
+}
