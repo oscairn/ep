@@ -5,7 +5,6 @@
 //! the filter that takes the pickups' doubled rate back to one. No denormal number is ever kept, so the caller need not
 //! set the processor to flush them.
 #![no_std]
-#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -15,8 +14,10 @@ mod sampled;
 mod voice;
 
 use alloc::boxed::Box;
-use alloc::vec;
+use alloc::vec::Vec;
 pub use model::{Attack, Cabinet, CabinetCurve, Clavinet, ClavinetPickup, ClavinetRocker, KeyVoicing, Kind, Mode, Model, Thump, TremoloShape, MODES};
+use oscairn_sample_playback::stream::Streams;
+use oscairn_sample_playback::Window;
 use preamp::{Mechanics, Preamp, PreampVoicing};
 pub use sampled::{LoadedModel, SampleBank, SampleRegion, SourceKind};
 use voice::{Batch, Pickup, State, Strike, Voice};
@@ -90,12 +91,17 @@ pub struct Engine {
     rate: f32,
     settings: Settings,
     built_in: [Model; 3],
+    /// Voices drop before `installed` and `streams` so readers never outlive their views or ring pool.
+    voices: Box<[Voice]>,
     installed: Option<Box<LoadedModel>>,
     /// Model waiting for sounding sampled voices to fade before swapping.
     next: Option<Option<Box<LoadedModel>>>,
     /// Previous model waiting for another thread to free.
     old: Option<Box<LoadedModel>>,
-    voices: Box<[Voice]>,
+    /// Optional streaming ring pool (from `oscairn-sample-io::Streamer`) for large sampled EPs.
+    streams: Option<Box<Streams>>,
+    /// Scratch window for `oscairn-sample-playback` interpolation (no per-chunk stack zeroing).
+    window: Window,
     /// Counts the changes to what a voice's modes are made with.
     stamp: u32,
     /// Preamp voicing captured from the last note struck (so changing Type leaves sounding notes alone).
@@ -131,14 +137,17 @@ impl Engine {
     pub fn new(rate: f32, settings: Settings) -> Engine {
         let built_in = Kind::ALL.map(Model::built_in);
         let initial = built_in[settings.kind as usize];
+        let voices = (0..VOICES).map(|_| Voice::free()).collect::<Vec<_>>().into_boxed_slice();
         Engine {
             rate,
             settings,
             built_in,
+            voices,
             installed: None,
             next: None,
             old: None,
-            voices: vec![Voice::FREE; VOICES].into_boxed_slice(),
+            streams: None,
+            window: Window::default(),
             stamp: 0,
             active_kind: initial.kind,
             active_cabinet: initial.cabinet,
@@ -157,7 +166,11 @@ impl Engine {
 
     /// Ends every note at once and puts the pedals up. The settings and the model stay.
     pub fn reset(&mut self) {
-        self.voices.fill(Voice::FREE);
+        let mut streams = self.streams.as_deref_mut();
+        for v in self.voices.iter_mut() {
+            v.sample.stop(streams.as_deref_mut());
+            *v = Voice::free();
+        }
         self.lift = 0.0;
         self.sostenuto = false;
         self.pitch_bend = 0.0;
@@ -201,6 +214,21 @@ impl Engine {
     /// True while a model change is waiting for sounding sampled voices to fade out.
     pub fn is_changing(&self) -> bool {
         self.next.is_some()
+    }
+
+    /// Attaches or detaches the streaming ring pool (`oscairn-sample-io::Streamer`).
+    pub fn set_streams(&mut self, streams: Option<Box<Streams>>) {
+        if let Some(old) = self.streams.as_deref_mut() {
+            for v in self.voices.iter_mut() {
+                v.sample.stop(Some(old));
+            }
+        }
+        self.streams = streams;
+    }
+
+    /// True if a streaming ring changed since the last call and the host should wake its I/O thread.
+    pub fn take_stream_wake(&mut self) -> bool {
+        self.streams.as_deref_mut().is_some_and(Streams::take_wake)
     }
 
     /// A replaced model no longer referenced by the audio thread, for the main thread to drop.
@@ -267,7 +295,7 @@ impl Engine {
             v.note_tuning = 0.0;
             v.volume_target = 1.0;
             v.set_damper(0.0);
-            v.strike(&model, source, bank, voicing, strike, self.rate);
+            v.strike(&model, source, bank, self.streams.as_deref_mut(), voicing, strike, self.rate);
             return;
         }
         self.limit(self.effective_polyphony() - 1);
@@ -280,8 +308,26 @@ impl Engine {
         let pitch_semitones = self.pitch_bend * self.settings.pitch_bend_range;
         let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
         let v = &mut self.voices[i];
-        v.start(note, self.stamp, &model, source, bank, voicing, clavinet_pickup, clavinet_mute, strike, pitch_semitones, self.rate);
-        v.strike(&model, source, bank, voicing, strike, self.rate);
+        v.start(
+            note,
+            self.stamp,
+            &model,
+            source,
+            bank,
+            self.streams.as_deref_mut(),
+            voicing,
+            clavinet_pickup,
+            clavinet_mute,
+            strike,
+            pitch_semitones,
+            self.rate,
+        );
+        if source == SourceKind::Modeled {
+            v.strike(&model, source, bank, self.streams.as_deref_mut(), voicing, strike, self.rate);
+        } else if source == SourceKind::Hybrid {
+            // Hybrid: sample already triggered in `start`; strike the physical resonator without re-triggering the sample.
+            v.strike(&model, SourceKind::Modeled, None, None, voicing, strike, self.rate);
+        }
     }
 
     fn effective_polyphony(&self) -> usize {
@@ -435,7 +481,8 @@ impl Engine {
             let smooth = (n as f32 / (0.005 * self.rate)).min(1.0);
             let bank = self.installed.as_deref().and_then(|m| m.samples.as_ref());
             let mut batch = Batch::EMPTY;
-            let mut over = |v: &mut Voice| {
+            let mut over = |v: &mut Voice, streams: Option<&mut Streams>| {
+                v.sample.stop(streams);
                 v.state = State::Free;
                 ended(v.note);
             };
@@ -450,10 +497,15 @@ impl Engine {
                 let pitch_target = bend_semitones + v.note_tuning;
                 let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
                 v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
-                batch.render(&mut self.voices, i, bus_l, bus_r, self.pickup, bank, &mut over);
+                batch.render(&mut self.voices, i, bus_l, bus_r, self.pickup, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut over);
             }
-            batch.flush(&mut self.voices, bus_l, bus_r, bank, &mut over);
+            batch.flush(&mut self.voices, bus_l, bus_r, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut over);
             if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
+                if let Some(streams) = self.streams.as_deref_mut() {
+                    for v in self.voices.iter_mut() {
+                        v.sample.stop(Some(streams));
+                    }
+                }
                 if let Some(next_model) = self.next.take() {
                     self.old = core::mem::replace(&mut self.installed, next_model);
                 }
@@ -468,6 +520,16 @@ impl Engine {
                 rocker: self.active_model_rocker.combine(self.settings.clavinet_rocker),
             };
             self.preamp.run(bus_l, bus_r, &noise, preamp_voicing, &self.settings, left, right);
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(streams) = self.streams.as_deref_mut() {
+            for v in self.voices.iter_mut() {
+                v.sample.stop(Some(streams));
+            }
         }
     }
 }

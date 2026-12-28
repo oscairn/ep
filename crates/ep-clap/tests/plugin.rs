@@ -908,7 +908,7 @@ fn write_synthetic_pack(path: &Path, samples: &[Vec<i16>]) -> Vec<[u8; 32]> {
         let mut rec = vec![0u8; len];
         let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
         file.extend_from_slice(&rec);
-        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: u64::from(info.head_len) + u64::from(info.window_bytes) });
         ids.push(info.id);
     }
     let tlen = pack::trailer_len(entries.len()).unwrap();
@@ -1073,4 +1073,276 @@ fn polyphony_256_voices_memory_and_voice_budget() {
         p.stop_processing.unwrap()(p);
         p.deactivate.unwrap()(p);
     }
+}
+
+/// Encodes mono 48 kHz 16-bit PCM into constant 1024-sample FLAC blocks (14 bytes/block -> >128 MiB decoded in <1 MiB).
+fn encode_constant_flac(blocks: u32, value: i16) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::with_capacity(blocks as usize * 14);
+    let mut table = Vec::with_capacity(blocks as usize + 1);
+    table.push(0u32);
+    for idx in 0..blocks {
+        // Block size code 10 = 1024 samples; sample rate code 10 = 48 kHz; mono (0), 16-bit (4 << 1).
+        let mut frame = vec![0xFF, 0xF8, (10 << 4) | 10, 4 << 1];
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        // Subframe header 0x00 = constant subframe, followed by one 16-bit big-endian sample.
+        frame.push(0x00);
+        frame.extend_from_slice(&value.to_be_bytes());
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+struct NoHostResolver;
+impl item::SampleResolver for NoHostResolver {
+    fn resolve_waveform(&self, _hex_id: &str) -> Option<PathBuf> {
+        None
+    }
+    fn resolve_sample(&self, _hex_id: &str, _raw_id: &[u8; 32]) -> Result<Option<oscairn_sample_io::Found>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn streaming_large_ep_model_over_128_mib_loads_reports_memory_and_zero_allocs_on_audio_thread() {
+    use oscairn_plugin::clap_sys::{audio_buffer::clap_audio_buffer, events::*, process::clap_process};
+    use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+    use samplepack::waveform::{self, KeyBank};
+
+    let dir = std::env::temp_dir().join(format!("oscairn-ep-large-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 4 samples x 18,432 blocks of 1024 frames = 75,497,472 frames (~144 MiB decoded PCM, well over the old 128 MiB cap).
+    let blocks_per_sample = 18_432u32;
+    let frames_per_sample = blocks_per_sample * 1024;
+    let mut pack_bytes = vec![0u8; PAGE];
+    pack::write_pack_header(&mut pack_bytes).unwrap();
+    let mut vs = VerifyScratch::new();
+    let mut entries = Vec::new();
+    let mut ids = Vec::new();
+    for s in 0..4u32 {
+        let (frame_data, table) = encode_constant_flac(blocks_per_sample, 4000 + (s as i16) * 1000);
+        let p = RecordParams {
+            channels: 1,
+            rate: 48_000,
+            block_size: 1024,
+            frames: frames_per_sample,
+            window: 0,
+            credit: "large stream test",
+            frame_data: &frame_data,
+            table: &table,
+        };
+        let len = pack::record_len(&p).unwrap();
+        let offset = pack_bytes.len() as u64;
+        let mut rec = vec![0u8; len];
+        let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+        pack_bytes.extend_from_slice(&rec);
+        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: u64::from(info.head_len) + u64::from(info.window_bytes) });
+        ids.push(info.id);
+    }
+    let tlen = pack::trailer_len(entries.len()).unwrap();
+    let toff = pack_bytes.len() as u64;
+    let mut trailer = vec![0u8; tlen];
+    pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+    pack_bytes.extend_from_slice(&trailer);
+    std::fs::write(dir.join("large.osp"), &pack_bytes).unwrap();
+
+    let banks = [
+        KeyBank { key_lo: 21, key_hi: 44, vel_lo: 1, vel_hi: 127, root: 36, sample: 0, ..Default::default() },
+        KeyBank { key_lo: 45, key_hi: 64, vel_lo: 1, vel_hi: 127, root: 60, sample: 1, ..Default::default() },
+        KeyBank { key_lo: 65, key_hi: 84, vel_lo: 1, vel_hi: 127, root: 72, sample: 2, ..Default::default() },
+        KeyBank { key_lo: 85, key_hi: 108, vel_lo: 1, vel_hi: 127, root: 96, sample: 3, ..Default::default() },
+    ];
+    let wf_len = waveform::file_len(&banks, &ids).unwrap();
+    let mut wf_buf = vec![0u8; wf_len];
+    waveform::build(&banks, &ids, &mut wf_buf).unwrap();
+    std::fs::write(dir.join("large.owf"), &wf_buf).unwrap();
+
+    let model_id = "com.example.ep.large-sampled".to_owned();
+    let doc_path = dir.join("large.json");
+    let doc = json!({
+        "format": item::TYPE,
+        "version": 1,
+        "info": { "id": model_id, "name": "Large Sampled EP", "fits": { "type": 0 } },
+        "source": "sampled",
+        "notes": { "waveform": "large.owf", "level": 1.0 }
+    });
+    std::fs::write(&doc_path, doc.to_string()).unwrap();
+
+    // Direct load: succeeds past 128 MiB, streams tails, and keeps only ~250 ms attack heads in RAM (< 1 MiB).
+    let (loaded, _deps) = item::load(&doc_path, &model_id, &NoHostResolver).expect(">128 MiB model must load");
+    assert!(loaded.streams(), ">128 MiB model must enable disk streaming");
+    assert!(loaded.sample_bytes() < (1 << 20), "preloaded heads must be < 1 MiB, got {}", loaded.sample_bytes());
+
+    // Through CLAP: memory reports preloaded heads + stream pool, and audio thread never allocates/deallocates.
+    let it = Item { id: model_id, sha256: "e".repeat(64), path: doc_path };
+    let h = Hosted::new(vec![]);
+    h.choose(Some(&it)).unwrap();
+
+    let mem_ext = h.table::<sys::oscairn_plugin_memory>(sys::ids::OSCAIRN_EXT_MEMORY);
+    // SAFETY: live plugin and valid memory struct.
+    let mem = unsafe {
+        let mut info = sys::oscairn_memory_t::default();
+        assert!(mem_ext.estimate.unwrap()(h.plugin, 48_000.0, 128, &mut info));
+        info
+    };
+    assert_eq!(mem.context_bytes, oscairn_ep_core::Engine::BYTES as u64 + oscairn_sample_playback::stream::POOL_BYTES as u64);
+    assert!(mem.asset_bytes > 0 && mem.asset_bytes < (1 << 20));
+
+    // SAFETY: live plugin, called in CLAP order on this test thread.
+    unsafe {
+        let p = &*h.plugin;
+        assert!(p.activate.unwrap()(p, 48_000.0, 1, 128) && p.start_processing.unwrap()(p));
+
+        let note_on = clap_event_note {
+            header: clap_event_header { size: size_of::<clap_event_note>() as u32, time: 0, space_id: 0, type_: CLAP_EVENT_NOTE_ON, flags: 0 },
+            note_id: 1,
+            port_index: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.9,
+        };
+        unsafe extern "C" fn size(l: *const clap_input_events) -> u32 {
+            // SAFETY: `l` is our valid `clap_input_events` struct for the duration of `process`.
+            if unsafe { (*l).ctx }.is_null() {
+                0
+            } else {
+                1
+            }
+        }
+        unsafe extern "C" fn get(l: *const clap_input_events, _: u32) -> *const clap_event_header {
+            // SAFETY: `l` is our valid `clap_input_events` whose `ctx` points to `note_on`.
+            unsafe { (*l).ctx }.cast()
+        }
+        unsafe extern "C" fn push(_: *const clap_output_events, _: *const clap_event_header) -> bool {
+            true
+        }
+
+        let mut channels = [[0.0f32; 128]; 2];
+        let before = CALLS.get();
+        for block in 0..160 {
+            let [l, r] = &mut channels;
+            let mut data = [l.as_mut_ptr(), r.as_mut_ptr()];
+            let mut out = clap_audio_buffer { data32: data.as_mut_ptr(), data64: std::ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
+            let ctx = if block == 0 { std::ptr::from_ref(&note_on).cast_mut().cast() } else { std::ptr::null_mut() };
+            let in_events = clap_input_events { ctx, size: Some(size), get: Some(get) };
+            let out_events = clap_output_events { ctx: std::ptr::null_mut(), try_push: Some(push) };
+            let process = clap_process {
+                steady_time: -1,
+                frames_count: 128,
+                transport: null(),
+                audio_inputs: null(),
+                audio_outputs: &mut out,
+                audio_inputs_count: 0,
+                audio_outputs_count: 1,
+                in_events: &in_events,
+                out_events: &out_events,
+            };
+            p.process.unwrap()(p, &process);
+            assert!(channels[0].iter().all(|x| x.is_finite()));
+        }
+        assert_eq!(CALLS.get(), before, "streaming audio thread must never allocate or free");
+
+        p.stop_processing.unwrap()(p);
+        p.deactivate.unwrap()(p);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streamed_vs_ram_item_load_equivalence_and_short_sample_fast_path() {
+    use oscairn_ep_core::{Engine, Kind, Note, Settings};
+    use oscairn_sample_io::Streamer;
+    use samplepack::waveform::{self, KeyBank};
+
+    let dir = std::env::temp_dir().join(format!("oscairn-ep-stream-equiv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Sample 0: short (4096 frames < 250 ms = 12000 frames) -> must stay 100% RAM-resident even in streaming mode.
+    // Sample 1: long (32768 frames > 250 ms) -> streams when over threshold, RAM-resident when under threshold.
+    let make_tone = |frames: usize, hz: f64| -> Vec<i16> {
+        (0..frames)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                ((-t * 1.2).exp() * (std::f64::consts::TAU * hz * t).sin() * 26_000.0) as i16
+            })
+            .collect()
+    };
+    let ids = write_synthetic_pack(&dir.join("ep.osp"), &[make_tone(4_096, 523.25), make_tone(32_768, 440.0)]);
+    let banks = [
+        KeyBank { key_lo: 21, key_hi: 59, vel_lo: 1, vel_hi: 127, root: 48, sample: 0, ..Default::default() },
+        KeyBank { key_lo: 60, key_hi: 108, vel_lo: 1, vel_hi: 127, root: 69, sample: 1, ..Default::default() },
+    ];
+    let wf_len = waveform::file_len(&banks, &ids).unwrap();
+    let mut wf_buf = vec![0u8; wf_len];
+    waveform::build(&banks, &ids, &mut wf_buf).unwrap();
+    std::fs::write(dir.join("notes.owf"), &wf_buf).unwrap();
+
+    let model_id = "com.example.ep.equiv".to_owned();
+    let doc_path = dir.join("equiv.json");
+    let doc = json!({
+        "format": item::TYPE,
+        "version": 1,
+        "info": { "id": model_id, "name": "Equiv", "fits": { "type": 0 } },
+        "source": "sampled",
+        "notes": { "waveform": "notes.owf", "level": 1.0 }
+    });
+    std::fs::write(&doc_path, doc.to_string()).unwrap();
+
+    // Under default 64 MiB threshold: 100% RAM-resident.
+    let (ram_model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
+    assert!(!ram_model.streams());
+
+    // With threshold = 0: short sample stays RAM-resident, long sample streams!
+    let (stream_model, _) = item::load_with_threshold(&doc_path, &model_id, &NoHostResolver, 0).unwrap();
+    let bank = stream_model.samples.as_ref().unwrap();
+    assert!(!bank.samples[0].streams(), "short sample (<250 ms) must stay 100% RAM-resident");
+    assert_eq!(bank.samples[0].head(), bank.samples[0].frames());
+    assert!(bank.samples[1].streams(), "long sample (>250 ms) must stream");
+    assert_eq!(bank.samples[1].head(), 12_000, "48 kHz attack preload window must be 250 ms (12000 frames)");
+
+    // Render key 69 (long sample) both RAM-resident and streamed via real `Streamer` in offline mode -> bit-exact!
+    let render_key = |model: oscairn_ep_core::LoadedModel, key: i16| {
+        let (streamer, streams) = Streamer::new().unwrap();
+        streams.offline_switch().set(true);
+        let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, ..Settings::default() });
+        engine.set_streams(Some(Box::new(streams)));
+        engine.set_loaded_model(Some(Box::new(model)));
+        engine.note_on(Note { id: 1, port: 0, channel: 0, key }, 0.9, |_| ());
+        let mut woke = engine.take_stream_wake();
+        if woke {
+            streamer.wake();
+        }
+        let (mut l, mut r) = (vec![0.0f32; 24_000], vec![0.0f32; 24_000]);
+        for (lc, rc) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
+            engine.render(lc, rc, |_| ());
+            if engine.take_stream_wake() {
+                woke = true;
+                streamer.wake();
+            }
+        }
+        (l, r, woke)
+    };
+
+    // Short sample in streaming model never wakes the streamer.
+    let (_, _, short_woke) = render_key(stream_model.clone(), 48);
+    assert!(!short_woke, "short sample must never wake disk thread");
+
+    // Long sample produces bit-exact identical stereo output whether RAM-resident or streamed via `Streamer`!
+    let (ram_l, ram_r, ram_woke) = render_key(ram_model, 69);
+    let (str_l, str_r, str_woke) = render_key(stream_model, 69);
+    assert!(!ram_woke);
+    assert!(str_woke);
+    assert_eq!(ram_l, str_l, "streamed left channel must match RAM bit-for-bit");
+    assert_eq!(ram_r, str_r, "streamed right channel must match RAM bit-for-bit");
+    assert!(loud(&str_l[14_000..]), "streamed sustain tail past 250 ms head must be audible");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
