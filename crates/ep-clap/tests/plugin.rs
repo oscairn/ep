@@ -1192,7 +1192,9 @@ fn streaming_large_ep_model_over_128_mib_loads_reports_memory_and_zero_allocs_on
         assert!(mem_ext.estimate.unwrap()(h.plugin, 48_000.0, 128, &mut info));
         info
     };
-    assert_eq!(mem.context_bytes, oscairn_ep_core::Engine::BYTES as u64 + oscairn_sample_playback::stream::POOL_BYTES as u64);
+    let expected_rings = oscairn_sample_io::stream_ring_cap(oscairn_ep::DEFAULT_STREAM_RINGS);
+    let expected_pool = oscairn_sample_playback::stream::pool_bytes_for(expected_rings) as u64;
+    assert_eq!(mem.context_bytes, oscairn_ep_core::Engine::BYTES as u64 + expected_pool);
     assert!(mem.asset_bytes > 0 && mem.asset_bytes < (1 << 20));
 
     // SAFETY: live plugin, called in CLAP order on this test thread.
@@ -1312,7 +1314,7 @@ fn streamed_vs_ram_item_load_equivalence_and_short_sample_fast_path() {
 
     // Render key 69 (long sample) both RAM-resident and streamed via real `Streamer` in offline mode -> bit-exact!
     let render_key = |model: oscairn_ep_core::LoadedModel, key: i16| {
-        let (streamer, streams) = Streamer::new().unwrap();
+        let (streamer, streams) = Streamer::with_capacity(oscairn_ep::DEFAULT_STREAM_RINGS).unwrap();
         streams.offline_switch().set(true);
         let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, ..Settings::default() });
         engine.set_streams(Some(Box::new(streams)));
@@ -1465,7 +1467,7 @@ fn high_polyphony_sustain_streaming_64_voices() {
     let (model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
     assert!(model.streams());
 
-    let (streamer, streams) = Streamer::new().unwrap();
+    let (streamer, streams) = Streamer::with_capacity(oscairn_ep::DEFAULT_STREAM_RINGS).unwrap();
     // Offline mode ensures deterministic zero-underrun behavior even on heavily loaded CI runners.
     streams.offline_switch().set(true);
     let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, polyphony: 64, ..Settings::default() });

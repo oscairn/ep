@@ -18,8 +18,8 @@ use oscairn_plugin::{
     Asset, AudioPort, Block, Class, Descriptor, Event, Factory, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote,
     CLAP_VERSION,
 };
-use oscairn_sample_io::Streamer;
-use oscairn_sample_playback::stream::POOL_BYTES;
+use oscairn_sample_io::{stream_ring_cap, Streamer};
+use oscairn_sample_playback::stream::pool_bytes_for;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
@@ -27,6 +27,8 @@ use std::sync::Arc;
 
 /// The Type parameter, which the model picker's filter names.
 pub const TYPE_PARAM: u32 = 1;
+/// Default streaming ring pool capacity (64 rings ≈ 1 MiB), capped by `OSCAIRN_MAX_STREAM_RINGS` when set.
+pub const DEFAULT_STREAM_RINGS: usize = 64;
 
 pub struct Ep {
     host: Host,
@@ -191,9 +193,11 @@ impl Plugin for Ep {
         let mut engine = Box::new(Engine::new(rate as f32, Settings::default()));
         let model = self.shared.model();
         if model.as_deref().is_some_and(oscairn_ep_core::LoadedModel::streams) {
-            if let Ok((streamer, streams)) = Streamer::new() {
+            let rings = stream_ring_cap(DEFAULT_STREAM_RINGS);
+            if let Ok((streamer, streams)) = Streamer::with_capacity(rings) {
+                let cap = streams.capacity();
                 self.streamer = Some(Box::new(streamer));
-                self.shared.mark_streaming(true);
+                self.shared.mark_streaming(cap);
                 engine.set_streams(Some(Box::new(streams)));
             }
         }
@@ -302,7 +306,8 @@ impl Plugin for Ep {
         Ok(())
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        let stream_pool = if self.shared.is_streaming() { POOL_BYTES as u64 } else { 0 };
+        let rings = self.shared.stream_rings();
+        let stream_pool = if rings > 0 { pool_bytes_for(rings) as u64 } else { 0 };
         Some(Memory { shared_bytes: 0, context_bytes: Engine::BYTES as u64 + stream_pool, asset_bytes: self.shared.sample_bytes() })
     }
     fn assets(&self, out: &mut Vec<Asset>) {

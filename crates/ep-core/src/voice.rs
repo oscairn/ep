@@ -51,6 +51,8 @@ pub struct Voice {
     pub state: State,
     pub held: bool,
     pub sostenuto: bool,
+    /// Monotonic birth order (`Engine::next_order`), used to break ties toward the oldest voice when stealing.
+    pub order: u64,
     /// Which settings its modes were made with (`Engine::stamp`): a strike with others needs a new voice.
     pub stamp: u32,
     /// The largest displacement its modes can reach now, in pickup widths.
@@ -108,6 +110,7 @@ impl Voice {
             state: State::Free,
             held: false,
             sostenuto: false,
+            order: 0,
             stamp: 0,
             swing: 0.0,
             note_tuning: 0.0,

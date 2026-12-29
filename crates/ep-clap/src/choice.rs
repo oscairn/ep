@@ -8,7 +8,7 @@
 //! which the copy keeps, so every other call reaches it unchanged.
 
 use crate::item::{self, AssetDep, SampleResolver};
-use crate::TYPE_PARAM;
+use crate::{DEFAULT_STREAM_RINGS, TYPE_PARAM};
 use oscairn_ep_core::LoadedModel;
 use oscairn_plugin::clap_sys::ext::log::{clap_host_log, CLAP_EXT_LOG, CLAP_LOG_WARNING};
 use oscairn_plugin::clap_sys::ext::params::{clap_plugin_params, CLAP_EXT_PARAMS};
@@ -16,13 +16,13 @@ use oscairn_plugin::clap_sys::ext::state::{clap_host_state, CLAP_EXT_STATE};
 use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::clap_plugin;
 use oscairn_plugin::sys;
-use oscairn_sample_io::{Found, Streamer};
+use oscairn_sample_io::{stream_ring_cap, Found, Streamer};
 use oscairn_sample_playback::Streams;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The `item-picker`'s id in the layout: part of the saved state, permanent.
@@ -59,8 +59,8 @@ pub struct Shared {
     next: AtomicPtr<LoadedModel>,
     /// Replaced model returned by the audio thread for the main thread to drop.
     old: AtomicPtr<LoadedModel>,
-    /// Whether a `Streamer` + `Streams` pair has been provisioned for the active engine.
-    streaming: AtomicBool,
+    /// Provisioned stream ring pool capacity for the active engine (0 when not streaming).
+    stream_rings: AtomicUsize,
     /// Newly created `Streamer` waiting for the audio thread to take (zero alloc/dealloc on audio thread).
     pending_streamer: AtomicPtr<Streamer>,
     /// Newly created `Streams` pool waiting for the audio thread to take.
@@ -105,7 +105,7 @@ impl Shared {
             choice: Mutex::default(),
             next: AtomicPtr::new(null_mut()),
             old: AtomicPtr::new(null_mut()),
-            streaming: AtomicBool::new(false),
+            stream_rings: AtomicUsize::new(0),
             pending_streamer: AtomicPtr::new(null_mut()),
             pending_streams: AtomicPtr::new(null_mut()),
         }
@@ -113,14 +113,16 @@ impl Shared {
 
     /// [main-thread] Provisions a `(Streamer, Streams)` pair if not already active for this instance.
     fn ensure_streamer(&self) {
-        if self.streaming.load(Acquire) {
+        if self.stream_rings.load(Acquire) > 0 {
             return;
         }
-        match Streamer::new() {
+        let rings = stream_ring_cap(DEFAULT_STREAM_RINGS);
+        match Streamer::with_capacity(rings) {
             Ok((streamer, streams)) => {
+                let cap = streams.capacity();
                 free_boxed(self.pending_streams.swap(Box::into_raw(Box::new(streams)), AcqRel));
                 free_boxed(self.pending_streamer.swap(Box::into_raw(Box::new(streamer)), AcqRel));
-                self.streaming.store(true, Release);
+                self.stream_rings.store(cap, Release);
             }
             Err(e) => self.warn(&format!("cannot start sample streaming I/O thread: {e}")),
         }
@@ -151,21 +153,29 @@ impl Shared {
         Some((unsafe { Box::from_raw(streamer) }, unsafe { Box::from_raw(streams) }))
     }
 
-    /// [main-thread] Marks streaming state when `Ep::activate` provisions its own `(Streamer, Streams)`.
-    pub fn mark_streaming(&self, on: bool) {
-        self.streaming.store(on, Release);
+    /// [main-thread] Records the provisioned ring pool capacity when `Ep::activate` creates its own `(Streamer, Streams)`.
+    pub fn mark_streaming(&self, rings: usize) {
+        self.stream_rings.store(rings, Release);
     }
 
     /// [main-thread] Clears any unconsumed pending streaming handles on `Ep::deactivate`.
     pub fn reset_streaming(&self) {
-        self.streaming.store(false, Release);
+        self.stream_rings.store(0, Release);
         free_boxed(self.pending_streams.swap(null_mut(), AcqRel));
         free_boxed(self.pending_streamer.swap(null_mut(), AcqRel));
     }
 
-    /// True if the currently loaded model uses disk streaming or a streaming pool is active.
-    pub fn is_streaming(&self) -> bool {
-        self.streaming.load(Acquire) || self.choice.lock().unwrap_or_else(PoisonError::into_inner).model.as_ref().is_some_and(LoadedModel::streams)
+    /// Number of streaming rings active or required by the currently loaded model (0 for RAM-resident models).
+    pub fn stream_rings(&self) -> usize {
+        let active = self.stream_rings.load(Acquire);
+        if active > 0 {
+            return active;
+        }
+        if self.choice.lock().unwrap_or_else(PoisonError::into_inner).model.as_ref().is_some_and(LoadedModel::streams) {
+            stream_ring_cap(DEFAULT_STREAM_RINGS)
+        } else {
+            0
+        }
     }
 
     /// [audio-thread] Takes the next pending model without locking, allocating, or freeing.

@@ -119,6 +119,8 @@ pub struct Engine {
     pitch_bend: f32,
     /// Host voice-budget cap (0: no cap beyond `settings.polyphony`).
     voice_limit: usize,
+    /// Monotonic birth counter assigned to each started/re-struck voice for oldest-first tie-breaking.
+    next_order: u64,
     /// Cumulative count of streaming voices that fell behind (`Reader::late`) and faded out.
     stream_underruns: u64,
     mechanics: Mechanics,
@@ -161,6 +163,7 @@ impl Engine {
             sostenuto: false,
             pitch_bend: 0.0,
             voice_limit: 0,
+            next_order: 0,
             stream_underruns: 0,
             mechanics: Mechanics::new(rate),
             preamp: Preamp::new(rate),
@@ -245,6 +248,11 @@ impl Engine {
         self.voices.iter().filter(|v| v.state != State::Free && v.sample.is_streaming()).count()
     }
 
+    /// Ring capacity of the attached streaming pool (0 if none is attached).
+    pub fn stream_capacity(&self) -> usize {
+        self.streams.as_deref().map_or(0, Streams::capacity)
+    }
+
     /// A replaced model no longer referenced by the audio thread, for the main thread to drop.
     pub fn retired(&mut self) -> Option<Box<LoadedModel>> {
         self.old.take()
@@ -302,9 +310,12 @@ impl Engine {
         }
         if let Some(i) = again {
             let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
+            let order = self.next_order;
+            self.next_order = self.next_order.wrapping_add(1);
             let v = &mut self.voices[i];
             ended(v.note);
             v.note = note;
+            v.order = order;
             v.held = true;
             v.note_tuning = 0.0;
             v.volume_target = 1.0;
@@ -313,12 +324,27 @@ impl Engine {
             return;
         }
         self.limit(self.effective_polyphony() - 1);
+        let needs_stream_ring = source != SourceKind::Modeled
+            && self.streams.is_some()
+            && self
+                .installed
+                .as_deref()
+                .filter(|m| m.model.kind == self.settings.kind)
+                .and_then(|m| m.samples.as_ref())
+                .is_some_and(|b| b.region_streams(note.key, strike.velocity));
+        if needs_stream_ring {
+            if let Some(cap) = self.streams.as_deref().map(Streams::capacity) {
+                self.limit_streaming(cap.saturating_sub(1));
+            }
+        }
         // With 16 to fade there is a free voice unless a burst of notes comes within 4 ms: then the quietest is cut.
         let i = self.voices.iter().position(|v| v.state == State::Free).or_else(|| self.quietest(|v| v.state == State::Fading));
         let Some(i) = i else { return };
         if self.voices[i].state != State::Free {
             ended(self.voices[i].note);
         }
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
         let pitch_semitones = self.pitch_bend * self.settings.pitch_bend_range;
         let bank = self.installed.as_deref().filter(|m| m.model.kind == self.settings.kind).and_then(|m| m.samples.as_ref());
         let v = &mut self.voices[i];
@@ -336,6 +362,7 @@ impl Engine {
             pitch_semitones,
             self.rate,
         );
+        v.order = order;
         if source == SourceKind::Modeled {
             v.strike(&model, source, bank, self.streams.as_deref_mut(), voicing, strike, self.rate);
         } else if source == SourceKind::Hybrid {
@@ -365,9 +392,28 @@ impl Engine {
         }
     }
 
+    /// Fades streaming voices out until at most `keep` sounding voices hold a stream ring:
+    /// releasing (not held or sostenuto) quietest/oldest first, then any sounding streaming voice.
+    fn limit_streaming(&mut self, keep: usize) {
+        let sounding_streaming = self.voices.iter().filter(|v| v.state == State::Sounding && v.sample.is_streaming()).count();
+        for _ in keep..sounding_streaming {
+            let next = self
+                .quietest_oldest(|v| v.state == State::Sounding && v.sample.is_streaming() && !v.held && !v.sostenuto)
+                .or_else(|| self.quietest_oldest(|v| v.state == State::Sounding && v.sample.is_streaming()));
+            if let Some(i) = next {
+                self.voices[i].fade_out(self.rate);
+            }
+        }
+    }
+
     fn quietest(&self, of: impl Fn(&Voice) -> bool) -> Option<usize> {
         let of = self.voices.iter().enumerate().filter(|(_, v)| of(v));
         of.min_by(|(_, a), (_, b)| a.swing.total_cmp(&b.swing)).map(|(i, _)| i)
+    }
+
+    fn quietest_oldest(&self, of: impl Fn(&Voice) -> bool) -> Option<usize> {
+        let of = self.voices.iter().enumerate().filter(|(_, v)| of(v));
+        of.min_by(|(_, a), (_, b)| a.swing.total_cmp(&b.swing).then_with(|| a.order.cmp(&b.order))).map(|(i, _)| i)
     }
 
     /// `velocity` is the key's speed on its way up; 0, which most keyboards send, is an even one.
