@@ -15,6 +15,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.4.0`: multi-maker physical modeling, Clavinet D6 controls, Cabinet and Tremolo Shape parameters.
 - `0.4.1`: responsive EP Overview Slint widget and compact layout (same CLAP state format as `0.4.0`).
 - `0.4.2`: smooth Preamp & Cab and Tremolo curves and Drag touch-area fix (same CLAP state format as `0.4.0`).
+- `0.5.0`: `oscairn/samplepack` disk streaming and CC 123 sustain release fix (same CLAP state format as `0.4.0`).
 
 ## The files
 
