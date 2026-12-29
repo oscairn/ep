@@ -5,9 +5,10 @@
 //! `CARGO_BUILD_JOBS=3 cargo test --locked --release -p oscairn-ep --test streaming_bench -- --ignored --nocapture`
 
 use oscairn_ep::item::{self, SampleResolver};
+use oscairn_ep::DEFAULT_STREAM_RINGS;
 use oscairn_ep_core::{Engine, Kind, Note, Settings};
-use oscairn_sample_io::{Found, Streamer};
-use oscairn_sample_playback::stream::{POOL_BYTES, STREAMS};
+use oscairn_sample_io::{stream_ring_cap, Found, Streamer};
+use oscairn_sample_playback::stream::pool_bytes_for;
 use samplepack::flac;
 use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
 use samplepack::waveform::{self, KeyBank};
@@ -223,12 +224,13 @@ fn benchmark_per_sample_streaming_and_high_polyphony() {
         whole_times_ms[1],
         whole_ram as f64 / (1024.0 * 1024.0),
     );
+    let rings = stream_ring_cap(DEFAULT_STREAM_RINGS);
     println!(
         "64 MiB EP bank (per-sample stream):       stream    median={:.2} ms, RAM={:.2} MiB (+ {:.2} MiB ring pool for {} rings)",
         stream_times_ms[1],
         stream_ram as f64 / (1024.0 * 1024.0),
-        POOL_BYTES as f64 / (1024.0 * 1024.0),
-        STREAMS,
+        pool_bytes_for(rings) as f64 / (1024.0 * 1024.0),
+        rings,
     );
     println!(
         "Short hybrid onset bank (.osp: {:.1} KiB): median={:.2} ms, RAM={:.2} KiB, streams=false (0 Streamer)",
@@ -241,7 +243,7 @@ fn benchmark_per_sample_streaming_and_high_polyphony() {
     //        (sustain pedal down + 32 and 64 simultaneous streaming voices, real-time mode, offline=false).
     println!("=== REAL-TIME AUDIO-THREAD CPU & HIGH-POLYPHONY STREAMING STRESS ===");
     for poly in [32usize, 64usize] {
-        let (streamer, streams) = Streamer::new().unwrap();
+        let (streamer, streams) = Streamer::with_capacity(rings).unwrap();
         // Real-time mode (NOT offline): audio thread never waits on disk I/O!
         streams.offline_switch().set(false);
         let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, polyphony: poly, ..Settings::default() });
@@ -309,7 +311,7 @@ fn benchmark_per_sample_streaming_and_high_polyphony() {
         let max_us = *block_us.last().unwrap();
 
         println!(
-            "{poly:2} voices (2.0 s @ 48 kHz, 128f/blk = 2667 us budget): mean={mean_us:.1} us, p50={p50_us:.1} us, p99={p99_us:.1} us, max={max_us:.1} us | rings={peak_rings}/{STREAMS} (end={active_end}), underruns={underruns}, dropped={ended}, max_sustain_delta={max_step_jump:.4}"
+            "{poly:2} voices (2.0 s @ 48 kHz, 128f/blk = 2667 us budget): mean={mean_us:.1} us, p50={p50_us:.1} us, p99={p99_us:.1} us, max={max_us:.1} us | rings={peak_rings}/{rings} (end={active_end}), underruns={underruns}, dropped={ended}, max_sustain_delta={max_step_jump:.4}"
         );
         assert_eq!(underruns, 0, "{poly}-voice real-time streaming had underruns!");
         assert_eq!(ended, 0, "{poly}-voice sustain dropped voices prematurely!");

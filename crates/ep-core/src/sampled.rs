@@ -75,6 +75,14 @@ impl SampleBank {
         self.samples.iter().any(SampleView::streams)
     }
 
+    /// True if the region selected for `(midi_key, velocity)` streams from disk.
+    pub fn region_streams(&self, midi_key: i16, velocity: f32) -> bool {
+        let midi = midi_key.clamp(0, 127) as u8;
+        let vel = ((velocity.clamp(0.0, 1.0) * 127.0) + 0.5) as i32;
+        let vel = vel.clamp(1, 127) as u8;
+        self.select(midi, vel).and_then(|r| self.samples.get(usize::from(r.sample))).is_some_and(SampleView::streams)
+    }
+
     /// Selects the best region for `midi` (0..=127) and `vel` (1..=127).
     pub fn select(&self, midi: u8, vel: u8) -> Option<&SampleRegion> {
         if self.regions.is_empty() {
@@ -155,7 +163,9 @@ pub(crate) struct SamplePlay {
     using_reader: bool,
     /// True when this voice currently holds a disk-streaming ring in `Streams`.
     streaming: bool,
-    /// RAM-only fallback cursor when no `Streams` pool is attached.
+    /// True when a streaming voice fell back to its RAM-preloaded head because all stream rings were temporarily busy.
+    head_only: bool,
+    /// RAM-only fallback cursor when no `Streams` pool is attached (or when playing the preloaded head only).
     frame: u32,
     frac: f32,
     end: u32,
@@ -178,6 +188,7 @@ impl SamplePlay {
             heads: Heads::default(),
             using_reader: false,
             streaming: false,
+            head_only: false,
             frame: 0,
             frac: 0.0,
             end: 0,
@@ -200,6 +211,7 @@ impl SamplePlay {
         self.reader = Reader::default();
         self.using_reader = false;
         self.streaming = false;
+        self.head_only = false;
         self.active = false;
     }
 
@@ -249,10 +261,28 @@ impl SamplePlay {
             // SAFETY: `view` lives in `Engine::installed: Option<Box<LoadedModel>>`, which stays alive and in place
             // until all active sampled voices have faded out and called `stop` (clearing `self.reader`), and in
             // `Engine::reset` / `Engine::drop`.
-            let Some(reader) = (unsafe { Reader::start(view, streams) }) else {
+            if let Some(reader) = unsafe { Reader::start(view, streams) } {
+                self.heads.start(0);
+                self.active = true;
+                self.sample = region.sample;
+                self.channels = view.channels();
+                self.base_step = base_step;
+                self.gain = gain;
+                self.env = 1.0;
+                self.half_decay = half_decay;
+                self.reader = reader;
+                self.using_reader = true;
+                self.streaming = view.streams();
+                self.head_only = false;
                 return;
-            };
-            self.heads.start(0);
+            }
+            // All streaming rings are temporarily busy (e.g. a stolen voice is finishing its 4 ms fade or awaiting I/O
+            // reclamation): play the RAM-preloaded attack head cleanly with a smooth end-of-head fade instead of silence.
+            if view.head() == 0 {
+                return;
+            }
+            let head = view.head();
+            let start = region.start.min(head.saturating_sub(1));
             self.active = true;
             self.sample = region.sample;
             self.channels = view.channels();
@@ -260,9 +290,15 @@ impl SamplePlay {
             self.gain = gain;
             self.env = 1.0;
             self.half_decay = half_decay;
-            self.reader = reader;
-            self.using_reader = true;
-            self.streaming = view.streams();
+            self.using_reader = false;
+            self.streaming = false;
+            self.head_only = true;
+            self.frame = start;
+            self.frac = 0.0;
+            self.end = head;
+            self.loop_start = 0;
+            self.loop_end = 0;
+            self.looped = false;
             return;
         }
 
@@ -286,6 +322,7 @@ impl SamplePlay {
         self.half_decay = half_decay;
         self.using_reader = false;
         self.streaming = false;
+        self.head_only = false;
         self.frame = start;
         self.frac = 0.0;
         self.end = end;
@@ -391,9 +428,10 @@ impl SamplePlay {
             return;
         };
         let c = usize::from(view.channels());
-        let total = view.frames();
+        let total = if self.head_only { view.head() } else { view.frames() };
         let end = if self.end == 0 || self.end > total { total } else { self.end };
-        let looped = self.looped && self.loop_end > self.loop_start && self.loop_end <= end;
+        let looped = !self.head_only && self.looped && self.loop_end > self.loop_start && self.loop_end <= end;
+        let head_fade = if self.head_only { ((0.004 * view.rate()) as u32).clamp(1, end.max(1)) } else { 0 };
         let pitch_ratio = if pitch_semitones == 0.0 { 1.0 } else { libm::powf(2.0, pitch_semitones / 12.0) };
         let step = (0.5 * self.base_step * pitch_ratio).clamp(0.005, MAX_STEP);
         let damp = half_damper * self.half_decay;
@@ -421,7 +459,8 @@ impl SamplePlay {
                 }
             };
             let s = cubic([at(0), at(1), at(2), at(3)], self.frac);
-            *dst += s * self.gain * self.env;
+            let tail_fade = if head_fade > 0 && end.saturating_sub(self.frame) < head_fade { (end - self.frame) as f32 / head_fade as f32 } else { 1.0 };
+            *dst += s * self.gain * self.env * tail_fade;
 
             self.frac += step;
             let whole = self.frac as u32;
