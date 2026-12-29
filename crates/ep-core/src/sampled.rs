@@ -153,6 +153,8 @@ pub(crate) struct SamplePlay {
     heads: Heads<4>,
     /// True when playing through `reader` + `heads`; false for the zero-overhead RAM-only fallback.
     using_reader: bool,
+    /// True when this voice currently holds a disk-streaming ring in `Streams`.
+    streaming: bool,
     /// RAM-only fallback cursor when no `Streams` pool is attached.
     frame: u32,
     frac: f32,
@@ -175,6 +177,7 @@ impl SamplePlay {
             reader: Reader::default(),
             heads: Heads::default(),
             using_reader: false,
+            streaming: false,
             frame: 0,
             frac: 0.0,
             end: 0,
@@ -184,6 +187,11 @@ impl SamplePlay {
         }
     }
 
+    /// True when this voice is actively streaming from disk through a `Streams` ring.
+    pub fn is_streaming(&self) -> bool {
+        self.active && self.streaming
+    }
+
     /// Releases any active streaming ring and clears the reader.
     pub fn stop(&mut self, streams: Option<&mut Streams>) {
         if let Some(streams) = streams {
@@ -191,6 +199,7 @@ impl SamplePlay {
         }
         self.reader = Reader::default();
         self.using_reader = false;
+        self.streaming = false;
         self.active = false;
     }
 
@@ -253,6 +262,7 @@ impl SamplePlay {
             self.half_decay = half_decay;
             self.reader = reader;
             self.using_reader = true;
+            self.streaming = view.streams();
             return;
         }
 
@@ -275,6 +285,7 @@ impl SamplePlay {
         self.env = 1.0;
         self.half_decay = half_decay;
         self.using_reader = false;
+        self.streaming = false;
         self.frame = start;
         self.frac = 0.0;
         self.end = end;

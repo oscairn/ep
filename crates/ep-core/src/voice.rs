@@ -399,11 +399,13 @@ impl Voice {
         streams: Option<&mut Streams>,
         window: &mut Window,
         rate: f32,
+        stream_underruns: &mut u64,
     ) -> bool {
         if self.sample.active {
             if let Some(bank) = bank {
                 let half_damper = if self.damper == 0.0 { 1.0 } else { expf(-0.5 * self.damp_rate * self.damper) };
                 if self.sample.add_2x(x, bank, streams, window, self.pitch, half_damper) {
+                    *stream_underruns += 1;
                     self.fade_out(rate);
                 }
             } else {
@@ -560,16 +562,17 @@ impl Batch {
         streams: Option<&mut Streams>,
         window: &mut Window,
         rate: f32,
+        stream_underruns: &mut u64,
         ended: &mut impl FnMut(&mut Voice, Option<&mut Streams>),
     ) {
         let mut streams = streams;
         if !(voices[i].use_modeled && voices[i].leak > 0.0) {
-            self.flush(voices, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate, ended);
+            self.flush(voices, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate, stream_underruns, ended);
             let mut x = [0.0f32; 2 * CHUNK];
             let x = &mut x[..bus_l.len()];
             let v = &mut voices[i];
             v.sound(x, pickup);
-            if v.finish(x, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate) {
+            if v.finish(x, bus_l, bus_r, bank, streams.as_deref_mut(), window, rate, stream_underruns) {
                 ended(v, streams);
             }
             return;
@@ -579,7 +582,7 @@ impl Batch {
         self.at[self.count] = i;
         self.count += 1;
         if self.count == LANES {
-            self.flush(voices, bus_l, bus_r, bank, streams, window, rate, ended);
+            self.flush(voices, bus_l, bus_r, bank, streams, window, rate, stream_underruns, ended);
         }
     }
 
@@ -594,6 +597,7 @@ impl Batch {
         streams: Option<&mut Streams>,
         window: &mut Window,
         rate: f32,
+        stream_underruns: &mut u64,
         ended: &mut impl FnMut(&mut Voice, Option<&mut Streams>),
     ) {
         if self.count == 0 {
@@ -614,7 +618,7 @@ impl Batch {
         for k in 0..self.count {
             let v = &mut voices[self.at[k]];
             v.heard = heard[k];
-            if v.finish(&mut self.x[k][..n], bus_l, bus_r, bank, streams.as_deref_mut(), window, rate) {
+            if v.finish(&mut self.x[k][..n], bus_l, bus_r, bank, streams.as_deref_mut(), window, rate, stream_underruns) {
                 ended(v, streams.as_deref_mut());
             }
         }

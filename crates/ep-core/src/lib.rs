@@ -119,6 +119,8 @@ pub struct Engine {
     pitch_bend: f32,
     /// Host voice-budget cap (0: no cap beyond `settings.polyphony`).
     voice_limit: usize,
+    /// Cumulative count of streaming voices that fell behind (`Reader::late`) and faded out.
+    stream_underruns: u64,
     mechanics: Mechanics,
     preamp: Preamp,
 }
@@ -159,6 +161,7 @@ impl Engine {
             sostenuto: false,
             pitch_bend: 0.0,
             voice_limit: 0,
+            stream_underruns: 0,
             mechanics: Mechanics::new(rate),
             preamp: Preamp::new(rate),
         }
@@ -174,6 +177,7 @@ impl Engine {
         self.lift = 0.0;
         self.sostenuto = false;
         self.pitch_bend = 0.0;
+        self.stream_underruns = 0;
         let m = self.model();
         self.active_kind = m.kind;
         self.active_cabinet = m.cabinet;
@@ -229,6 +233,16 @@ impl Engine {
     /// True if a streaming ring changed since the last call and the host should wake its I/O thread.
     pub fn take_stream_wake(&mut self) -> bool {
         self.streams.as_deref_mut().is_some_and(Streams::take_wake)
+    }
+
+    /// Cumulative count of streaming voices that experienced a disk-stream underrun (`Reader::late`).
+    pub fn stream_underruns(&self) -> u64 {
+        self.stream_underruns
+    }
+
+    /// Number of active voices currently holding a disk-streaming ring in `Streams`.
+    pub fn streaming_voices(&self) -> usize {
+        self.voices.iter().filter(|v| v.state != State::Free && v.sample.is_streaming()).count()
     }
 
     /// A replaced model no longer referenced by the audio thread, for the main thread to drop.
@@ -497,9 +511,21 @@ impl Engine {
                 let pitch_target = bend_semitones + v.note_tuning;
                 let pitch_next = v.pitch() + (pitch_target - v.pitch()) * smooth;
                 v.set_pitch(if libm::fabsf(pitch_target - pitch_next) < 1e-4 { pitch_target } else { pitch_next }, self.rate);
-                batch.render(&mut self.voices, i, bus_l, bus_r, self.pickup, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut over);
+                batch.render(
+                    &mut self.voices,
+                    i,
+                    bus_l,
+                    bus_r,
+                    self.pickup,
+                    bank,
+                    self.streams.as_deref_mut(),
+                    &mut self.window,
+                    self.rate,
+                    &mut self.stream_underruns,
+                    &mut over,
+                );
             }
-            batch.flush(&mut self.voices, bus_l, bus_r, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut over);
+            batch.flush(&mut self.voices, bus_l, bus_r, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut self.stream_underruns, &mut over);
             if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
                 if let Some(streams) = self.streams.as_deref_mut() {
                     for v in self.voices.iter_mut() {

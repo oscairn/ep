@@ -1296,17 +1296,19 @@ fn streamed_vs_ram_item_load_equivalence_and_short_sample_fast_path() {
     });
     std::fs::write(&doc_path, doc.to_string()).unwrap();
 
-    // Under default 64 MiB threshold: 100% RAM-resident.
-    let (ram_model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
-    assert!(!ram_model.streams());
-
-    // With threshold = 0: short sample stays RAM-resident, long sample streams!
-    let (stream_model, _) = item::load_with_threshold(&doc_path, &model_id, &NoHostResolver, 0).unwrap();
+    // Pure per-sample streaming: `item::load` automatically streams Sample 1 (> 250 ms) regardless of total bank size,
+    // while keeping Sample 0 (<= 250 ms) 100% RAM-resident.
+    let (stream_model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
+    assert!(stream_model.streams());
     let bank = stream_model.samples.as_ref().unwrap();
-    assert!(!bank.samples[0].streams(), "short sample (<250 ms) must stay 100% RAM-resident");
+    assert!(!bank.samples[0].streams(), "short sample (<=250 ms) must stay 100% RAM-resident");
     assert_eq!(bank.samples[0].head(), bank.samples[0].frames());
-    assert!(bank.samples[1].streams(), "long sample (>250 ms) must stream");
+    assert!(bank.samples[1].streams(), "long sample (>250 ms) must stream automatically");
     assert_eq!(bank.samples[1].head(), 12_000, "48 kHz attack preload window must be 250 ms (12000 frames)");
+
+    // `item::load_whole` decodes everything into RAM for bit-exact equivalence verification.
+    let (ram_model, _) = item::load_whole(&doc_path, &model_id, &NoHostResolver).unwrap();
+    assert!(!ram_model.streams());
 
     // Render key 69 (long sample) both RAM-resident and streamed via real `Streamer` in offline mode -> bit-exact!
     let render_key = |model: oscairn_ep_core::LoadedModel, key: i16| {
@@ -1320,6 +1322,7 @@ fn streamed_vs_ram_item_load_equivalence_and_short_sample_fast_path() {
         if woke {
             streamer.wake();
         }
+        let streaming_voices = engine.streaming_voices();
         let (mut l, mut r) = (vec![0.0f32; 24_000], vec![0.0f32; 24_000]);
         for (lc, rc) in l.chunks_mut(128).zip(r.chunks_mut(128)) {
             engine.render(lc, rc, |_| ());
@@ -1328,21 +1331,178 @@ fn streamed_vs_ram_item_load_equivalence_and_short_sample_fast_path() {
                 streamer.wake();
             }
         }
-        (l, r, woke)
+        (l, r, woke, streaming_voices, engine.stream_underruns())
     };
 
-    // Short sample in streaming model never wakes the streamer.
-    let (_, _, short_woke) = render_key(stream_model.clone(), 48);
+    // Short sample in streaming model never wakes the streamer and holds 0 stream rings.
+    let (_, _, short_woke, short_rings, short_underruns) = render_key(stream_model.clone(), 48);
     assert!(!short_woke, "short sample must never wake disk thread");
+    assert_eq!(short_rings, 0, "short sample must not occupy a stream ring");
+    assert_eq!(short_underruns, 0);
 
     // Long sample produces bit-exact identical stereo output whether RAM-resident or streamed via `Streamer`!
-    let (ram_l, ram_r, ram_woke) = render_key(ram_model, 69);
-    let (str_l, str_r, str_woke) = render_key(stream_model, 69);
+    let (ram_l, ram_r, ram_woke, ram_rings, ram_underruns) = render_key(ram_model, 69);
+    let (str_l, str_r, str_woke, str_rings, str_underruns) = render_key(stream_model, 69);
     assert!(!ram_woke);
+    assert_eq!(ram_rings, 0);
+    assert_eq!(ram_underruns, 0);
     assert!(str_woke);
+    assert_eq!(str_rings, 1);
+    assert_eq!(str_underruns, 0);
     assert_eq!(ram_l, str_l, "streamed left channel must match RAM bit-for-bit");
     assert_eq!(ram_r, str_r, "streamed right channel must match RAM bit-for-bit");
     assert!(loud(&str_l[14_000..]), "streamed sustain tail past 250 ms head must be audible");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn short_only_hybrid_bank_stays_ram_resident_with_zero_streamer() {
+    use oscairn_ep_core::{Engine, Kind, Note, Settings};
+    use samplepack::waveform::{self, KeyBank};
+
+    let dir = std::env::temp_dir().join(format!("oscairn-ep-short-only-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // All onset samples <= 250 ms (12,000 frames at 48 kHz): must stay 100% RAM-resident with zero Streamer.
+    let make_onset = |frames: usize, hz: f64| -> Vec<i16> {
+        (0..frames)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                ((-t * 18.0).exp() * (std::f64::consts::TAU * hz * t).sin() * 24_000.0) as i16
+            })
+            .collect()
+    };
+    let ids = write_synthetic_pack(&dir.join("onsets.osp"), &[make_onset(4_096, 261.63), make_onset(11_776, 523.25)]);
+    let banks = [
+        KeyBank { key_lo: 21, key_hi: 60, vel_lo: 1, vel_hi: 127, root: 48, sample: 0, ..Default::default() },
+        KeyBank { key_lo: 61, key_hi: 108, vel_lo: 1, vel_hi: 127, root: 72, sample: 1, ..Default::default() },
+    ];
+    let wf_len = waveform::file_len(&banks, &ids).unwrap();
+    let mut wf_buf = vec![0u8; wf_len];
+    waveform::build(&banks, &ids, &mut wf_buf).unwrap();
+    std::fs::write(dir.join("onsets.owf"), &wf_buf).unwrap();
+
+    let model_id = "com.example.ep.hybrid-short".to_owned();
+    let doc_path = dir.join("hybrid-short.json");
+    let doc = json!({
+        "format": item::TYPE,
+        "version": 1,
+        "info": { "id": model_id, "name": "Hybrid Short", "fits": { "type": 0 } },
+        "source": "hybrid",
+        "notes": { "waveform": "onsets.owf", "level": 1.0 }
+    });
+    std::fs::write(&doc_path, doc.to_string()).unwrap();
+
+    let (model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
+    assert!(!model.streams(), "bank with all samples <= preload_frames must not require a Streamer");
+    let bank = model.samples.as_ref().unwrap();
+    assert!(bank.samples.iter().all(|v| !v.streams() && v.head() == v.frames()));
+
+    // Plays cleanly on Engine with `streams = None` (zero Streamer creation).
+    let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, ..Settings::default() });
+    engine.set_loaded_model(Some(Box::new(model)));
+    engine.note_on(Note { id: 1, port: 0, channel: 0, key: 60 }, 0.85, |_| ());
+    engine.note_on(Note { id: 2, port: 0, channel: 0, key: 72 }, 0.85, |_| ());
+    assert_eq!(engine.streaming_voices(), 0);
+    let (mut l, mut r) = (vec![0.0f32; 8_192], vec![0.0f32; 8_192]);
+    engine.render(&mut l, &mut r, |_| ());
+    assert!(loud(&l));
+    assert_eq!(engine.stream_underruns(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn high_polyphony_sustain_streaming_64_voices() {
+    use oscairn_ep_core::{Engine, Kind, Note, Settings};
+    use oscairn_sample_io::Streamer;
+    use samplepack::waveform::{self, KeyBank};
+
+    let dir = std::env::temp_dir().join(format!("oscairn-ep-poly64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 8 distinct ~1.024 s (49,152 frames = 192*256 > 12,000 preload) samples spread across the keyboard.
+    let pcm_samples: Vec<Vec<i16>> = (0..8)
+        .map(|k| {
+            let hz = 110.0 * 2.0f64.powf(k as f64 * 0.5);
+            (0..49_152)
+                .map(|i| {
+                    let t = i as f64 / 48_000.0;
+                    ((-t * 0.8).exp() * (std::f64::consts::TAU * hz * t).sin() * 20_000.0) as i16
+                })
+                .collect()
+        })
+        .collect();
+    let ids = write_synthetic_pack(&dir.join("poly64.osp"), &pcm_samples);
+    let banks: Vec<KeyBank> = (0..8)
+        .map(|k| KeyBank {
+            key_lo: 21 + k as u8 * 11,
+            key_hi: (31 + k as u8 * 11).min(108),
+            vel_lo: 1,
+            vel_hi: 127,
+            root: 26 + k as u8 * 11,
+            sample: k as u16,
+            ..Default::default()
+        })
+        .collect();
+    let wf_len = waveform::file_len(&banks, &ids).unwrap();
+    let mut wf_buf = vec![0u8; wf_len];
+    waveform::build(&banks, &ids, &mut wf_buf).unwrap();
+    std::fs::write(dir.join("poly64.owf"), &wf_buf).unwrap();
+
+    let model_id = "com.example.ep.poly64".to_owned();
+    let doc_path = dir.join("poly64.json");
+    let doc = json!({
+        "format": item::TYPE,
+        "version": 1,
+        "info": { "id": model_id, "name": "Poly64", "fits": { "type": 0 } },
+        "source": "sampled",
+        "notes": { "waveform": "poly64.owf", "level": 1.0 }
+    });
+    std::fs::write(&doc_path, doc.to_string()).unwrap();
+
+    let (model, _) = item::load(&doc_path, &model_id, &NoHostResolver).unwrap();
+    assert!(model.streams());
+
+    let (streamer, streams) = Streamer::new().unwrap();
+    // Offline mode ensures deterministic zero-underrun behavior even on heavily loaded CI runners.
+    streams.offline_switch().set(true);
+    let mut engine = Engine::new(48_000.0, Settings { kind: Kind::Tine, noise: 0.0, polyphony: 64, ..Settings::default() });
+    engine.set_streams(Some(Box::new(streams)));
+    engine.set_loaded_model(Some(Box::new(model)));
+    engine.pedal(1.0);
+
+    // Strike 64 distinct keys with sustain pedal down, then release keys (pedal holds all 64).
+    for i in 0..64i32 {
+        let key = 24 + i as i16;
+        engine.note_on(Note { id: i + 1, port: 0, channel: 0, key }, 0.75, |_| ());
+        engine.note_off(Note { id: i + 1, port: 0, channel: 0, key }, 0.5);
+    }
+    if engine.take_stream_wake() {
+        streamer.wake();
+    }
+    assert_eq!(engine.streaming_voices(), 64, "all 64 voices must hold active stream rings");
+
+    // Render 0.6 s (28,800 frames > 250 ms preload window) in 128-frame blocks.
+    let mut ended = 0usize;
+    let mut l = [0.0f32; 128];
+    let mut r = [0.0f32; 128];
+    let mut tail_rms_sum = 0.0f64;
+    for blk in 0..(28_800 / 128) {
+        engine.render(&mut l, &mut r, |_| ended += 1);
+        if engine.take_stream_wake() {
+            streamer.wake();
+        }
+        assert!(l.iter().all(|s| s.is_finite()) && r.iter().all(|s| s.is_finite()));
+        if blk >= 120 {
+            tail_rms_sum += l.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>();
+        }
+    }
+    assert_eq!(engine.stream_underruns(), 0, "64 simultaneous streaming voices must have 0 underruns");
+    assert_eq!(ended, 0, "no sustained voice should drop prematurely");
+    assert_eq!(engine.streaming_voices(), 64, "all 64 voices must remain actively streaming past 250 ms");
+    assert!(tail_rms_sum > 0.1, "streamed sustain tail past 250 ms must be strongly audible");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
