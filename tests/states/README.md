@@ -16,6 +16,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.4.1`: responsive EP Overview Slint widget and compact layout (same CLAP state format as `0.4.0`).
 - `0.4.2`: smooth Preamp & Cab and Tremolo curves and Drag touch-area fix (same CLAP state format as `0.4.0`).
 - `0.5.0`: `oscairn/samplepack` disk streaming and CC 123 sustain release fix (same CLAP state format as `0.4.0`).
+- `0.5.1`: per-sample streaming, configurable 64-ring pool, and ring-aware voice stealing (same CLAP state format as `0.4.0`).
 
 ## The files
 
