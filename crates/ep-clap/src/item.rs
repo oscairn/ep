@@ -23,10 +23,6 @@ pub const TYPE: &str = "org.oscairn.ep.model";
 /// The newest document version this build reads.
 pub const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024;
-/// Models with total decoded PCM at or below this threshold (64 MiB) stay 100% RAM-resident with zero disk-thread
-/// wakeups. Larger sampled models preload only the attack head (~250 ms) and stream sustain tails via
-/// `oscairn-sample-io::Streamer`.
-pub const STREAM_THRESHOLD_BYTES: u64 = 64 << 20;
 
 /// A waveform reference in a `"hybrid"` or `"sampled"` EP model's `notes` section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -552,12 +548,20 @@ pub fn read(path: &Path, id: &str) -> Result<Model, String> {
 }
 
 /// Reads an installed item's document and loads its `.owf`/`.osp` samples if `"hybrid"` or `"sampled"`.
+///
+/// Streaming is decided purely per sample (matching `oscairn/sampler`): any sample at or below the attack preload
+/// window (~250 ms) stays 100% RAM-resident; longer samples preload their attack head and stream sustain tails from
+/// `.osp` via `oscairn-sample-io::Streamer` regardless of total bank size.
 pub fn load(path: &Path, id: &str, resolver: &dyn SampleResolver) -> Result<(LoadedModel, Vec<AssetDep>), String> {
-    load_with_threshold(path, id, resolver, STREAM_THRESHOLD_BYTES)
+    load_inner(path, id, resolver, false)
 }
 
-/// Like [`load`], with an explicit decoded-PCM byte threshold above which long samples stream sustain tails from disk.
-pub fn load_with_threshold(path: &Path, id: &str, resolver: &dyn SampleResolver, stream_threshold: u64) -> Result<(LoadedModel, Vec<AssetDep>), String> {
+/// Like [`load`], decoding every region into RAM with no disk streaming (for comparisons and tests).
+pub fn load_whole(path: &Path, id: &str, resolver: &dyn SampleResolver) -> Result<(LoadedModel, Vec<AssetDep>), String> {
+    load_inner(path, id, resolver, true)
+}
+
+fn load_inner(path: &Path, id: &str, resolver: &dyn SampleResolver, whole: bool) -> Result<(LoadedModel, Vec<AssetDep>), String> {
     let fail = |e: String| format!("{}: {e}", path.display());
     let text = read_text(path)?;
     let parsed = parse_item(&text).map_err(fail)?;
@@ -568,7 +572,7 @@ pub fn load_with_threshold(path: &Path, id: &str, resolver: &dyn SampleResolver,
         return Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: None, voicing: parsed.voicing }, Vec::new()));
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (bank, deps) = load_samples(notes, dir, resolver, stream_threshold).map_err(fail)?;
+    let (bank, deps) = load_samples(notes, dir, resolver, whole).map_err(fail)?;
     Ok((LoadedModel { model: parsed.model, source: parsed.source, samples: Some(bank), voicing: parsed.voicing }, deps))
 }
 
@@ -625,7 +629,7 @@ struct ViewKey {
     looped: bool,
 }
 
-fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, stream_threshold: u64) -> Result<(SampleBank, Vec<AssetDep>), String> {
+fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, whole: bool) -> Result<(SampleBank, Vec<AssetDep>), String> {
     let (wf_path, expected) = match &spec.waveform {
         WaveformRef::Id(raw, hex) => (resolver.resolve_waveform(hex).unwrap_or_else(|| dir.join(format!("{hex}.owf"))), Some(*raw)),
         WaveformRef::Local(rel) => (dir.join(rel), None),
@@ -670,7 +674,6 @@ fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, str
     // Resolve and check every referenced sample record (header + frame table only, no PCM decoded yet).
     let mut local_packs: Option<HashMap<[u8; 32], Found>> = None;
     let mut records: Vec<(Record, String)> = Vec::with_capacity(sample_ids.len());
-    let mut total_decoded_bytes: u64 = 0;
     for sid in &sample_ids {
         let hex = hex_string(sid);
         let found = match resolver.resolve_sample(&hex, sid)? {
@@ -681,14 +684,10 @@ fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, str
             }
         };
         let record = found.check().map_err(|e| format!("sample {hex}: {e}"))?;
-        let info = record.info();
-        total_decoded_bytes = total_decoded_bytes.saturating_add(u64::from(info.frames) * u64::from(info.channels) * 2);
         deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex.clone() });
         records.push((record, hex));
     }
 
-    // Small banks (<= 64 MiB decoded PCM) stay 100% RAM-resident with zero disk-thread wakeups.
-    let whole_bank = total_decoded_bytes <= stream_threshold;
     let mut decoder = Decoder::new();
     let mut view_map: BTreeMap<ViewKey, u16> = BTreeMap::new();
     let mut samples: Vec<SampleView> = Vec::new();
@@ -711,7 +710,7 @@ fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver, str
             None => {
                 let idx = u16::try_from(samples.len()).map_err(|_| "too many sample views in model".to_owned())?;
                 let preload = preload_frames(info, start);
-                let streams = !whole_bank && matches!(info.block_size, 256 | 512 | 1024) && frames > preload;
+                let streams = !whole && matches!(info.block_size, 256 | 512 | 1024) && frames > preload;
                 let view = if !streams {
                     let data = read_guarded(record, start, frames, GUARD_PRE, GUARD_POST, &mut decoder, hex)?;
                     let view = SampleView::new(data, frames, frames, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
