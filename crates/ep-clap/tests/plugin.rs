@@ -1508,3 +1508,16 @@ fn high_polyphony_sustain_streaming_64_voices() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn item_choice_rejects_null_plugin_pointer() {
+    let h = Hosted::new(Vec::new());
+    let t = h.table::<sys::oscairn_plugin_item_choice>(sys::ids::OSCAIRN_EXT_ITEM_CHOICE);
+    let mut message = [0 as c_char; 64];
+    let (mut id, mut sha) = ([0 as c_char; 65], [0 as c_char; 65]);
+    // SAFETY: null plugin pointer must be rejected cleanly without dereferencing.
+    unsafe {
+        assert!(!t.set_item.unwrap()(null(), c"model".as_ptr(), CString::new(item::TYPE).unwrap().as_ptr(), null(), message.as_mut_ptr(), 64));
+        assert!(!t.get_item.unwrap()(null(), c"model".as_ptr(), id.as_mut_ptr(), sha.as_mut_ptr()));
+    }
+}

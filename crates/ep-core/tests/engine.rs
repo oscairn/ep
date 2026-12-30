@@ -1165,3 +1165,53 @@ fn non_finite_inputs_do_not_poison_engine_state() {
     }
     assert!(engine.quiet(), "engine failed to return to quiet after non-finite inputs");
 }
+
+#[test]
+fn pending_model_swap_completes_across_reset_and_quiet_render() {
+    use oscairn_ep_core::{LoadedModel, Model, SampleBank, SampleRegion, SourceKind};
+    use oscairn_sample_playback::SampleView;
+    use std::f64::consts::TAU;
+
+    let make_model = |freq: f64| -> Box<LoadedModel> {
+        let pcm: Vec<i16> = (0..24_000).map(|i| ((TAU * freq * i as f64 / f64::from(RATE)).sin() * 24_000.0) as i16).collect();
+        let view = SampleView::whole(&pcm, 1, RATE).unwrap();
+        let region = SampleRegion {
+            key_lo: 0,
+            key_hi: 127,
+            vel_lo: 1,
+            vel_hi: 127,
+            root: 69,
+            transpose: 0,
+            tune_cents: 0.0,
+            gain: 1.0,
+            start: 0,
+            end: 0,
+            loop_start: 0,
+            loop_end: 0,
+            looped: false,
+            sample: 0,
+        };
+        let bank = SampleBank { samples: vec![view], regions: vec![region], level: 1.0 };
+        Box::new(LoadedModel { model: Model::built_in(Kind::Tine), source: SourceKind::Sampled, samples: Some(bank), voicing: None })
+    };
+
+    let mut rig = Rig::new(of(Kind::Tine));
+    rig.engine.set_loaded_model(Some(make_model(440.0)));
+    rig.on(69, 0.8);
+    rig.play(0.05);
+
+    // Request swap to 880 Hz while 440 Hz sampled voice is active, then reset immediately.
+    rig.engine.set_loaded_model(Some(make_model(880.0)));
+    assert!(rig.engine.is_changing());
+    rig.engine.reset();
+    rig.play(0.02);
+
+    assert!(!rig.engine.is_changing(), "pending model swap must complete after reset");
+    assert!(rig.engine.retired().is_some(), "previous model must be retired after reset");
+
+    // Next note must play the new 880 Hz model, not the old 440 Hz one.
+    rig.on(69, 0.8);
+    let y = rig.play(0.2);
+    let tail = &y[2400..];
+    assert!(partial(tail, 880.0) > 5.0 * partial(tail, 440.0), "expected 880 Hz after model swap + reset");
+}

@@ -181,6 +181,7 @@ impl Engine {
         self.sostenuto = false;
         self.pitch_bend = 0.0;
         self.stream_underruns = 0;
+        self.complete_pending_model();
         let m = self.model();
         self.active_kind = m.kind;
         self.active_cabinet = m.cabinet;
@@ -221,6 +222,25 @@ impl Engine {
     /// True while a model change is waiting for sounding sampled voices to fade out.
     pub fn is_changing(&self) -> bool {
         self.next.is_some()
+    }
+
+    /// True while a replaced model is waiting to be taken by [`Engine::retired`].
+    pub fn has_retired(&self) -> bool {
+        self.old.is_some()
+    }
+
+    /// Installs a queued model once no sampled voices remain active and the retirement slot is free.
+    fn complete_pending_model(&mut self) {
+        if self.next.is_some() && self.old.is_none() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
+            if let Some(streams) = self.streams.as_deref_mut() {
+                for v in self.voices.iter_mut() {
+                    v.sample.stop(Some(streams));
+                }
+            }
+            if let Some(next_model) = self.next.take() {
+                self.old = core::mem::replace(&mut self.installed, next_model);
+            }
+        }
     }
 
     /// Attaches or detaches the streaming ring pool (`oscairn-sample-io::Streamer`).
@@ -530,8 +550,10 @@ impl Engine {
         left[len..].fill(0.0);
         right[len..].fill(0.0);
         if len == 0 {
+            self.complete_pending_model();
             return;
         }
+        self.complete_pending_model();
         self.limit(self.effective_polyphony());
         let active_model = self.model();
         let thump = active_model.thump;
@@ -589,16 +611,7 @@ impl Engine {
                 );
             }
             batch.flush(&mut self.voices, bus_l, bus_r, bank, self.streams.as_deref_mut(), &mut self.window, self.rate, &mut self.stream_underruns, &mut over);
-            if self.next.is_some() && !self.voices.iter().any(|v| v.state != State::Free && v.sample.active) {
-                if let Some(streams) = self.streams.as_deref_mut() {
-                    for v in self.voices.iter_mut() {
-                        v.sample.stop(Some(streams));
-                    }
-                }
-                if let Some(next_model) = self.next.take() {
-                    self.old = core::mem::replace(&mut self.installed, next_model);
-                }
-            }
+            self.complete_pending_model();
             let mut noise = [0.0f32; CHUNK];
             self.mechanics.run(&thump, &attack, &mut noise[..n]);
             let preamp_voicing = PreampVoicing {
