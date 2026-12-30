@@ -1088,3 +1088,80 @@ fn streamed_playback_is_bit_exact_with_ram_and_underrun_fades_cleanly() {
         assert!(matches!(io.poll(k), IoState::Free));
     }
 }
+
+#[test]
+fn render_handles_zero_one_large_and_mismatched_buffer_lengths() {
+    let mut engine = Engine::new(RATE, Settings::default());
+    engine.note_on(note(60), 0.8, |_| {});
+
+    // Zero-length block.
+    engine.render(&mut [], &mut [], |_| {});
+
+    // 1-sample blocks.
+    for _ in 0..32 {
+        let (mut l, mut r) = ([0.0; 1], [0.0; 1]);
+        engine.render(&mut l, &mut r, |_| {});
+        assert!(l[0].is_finite() && r[0].is_finite());
+    }
+
+    // Mismatched L/R buffer lengths must never panic and must zero excess tail.
+    let mut l = vec![1.0; 100];
+    let mut r = vec![1.0; 25];
+    engine.render(&mut l, &mut r, |_| {});
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    assert!(l[25..].iter().all(|x| *x == 0.0));
+
+    let mut l = vec![1.0; 17];
+    let mut r = vec![1.0; 80];
+    engine.render(&mut l, &mut r, |_| {});
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    assert!(r[17..].iter().all(|x| *x == 0.0));
+
+    // Large block (4096).
+    let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
+    engine.render(&mut l, &mut r, |_| {});
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+}
+
+#[test]
+fn extreme_sample_rates_and_high_keys_stay_finite_and_bounded() {
+    for rate in [8_000.0f32, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        for kind in Kind::ALL {
+            let s = Settings { kind, drive: 1.0, bass: 15.0, treble: 15.0, tremolo_depth: 1.0, tremolo_rate: 12.0, ..Settings::default() };
+            let mut engine = Engine::new(rate, s);
+            for key in [21i16, 60, 105, 108, 114, 127] {
+                engine.note_on(note(key), 1.0, |_| {});
+            }
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            for _ in 0..8 {
+                engine.render(&mut l, &mut r, |_| {});
+                assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() <= 1.0), "unstable output at {rate} Hz ({kind:?})");
+            }
+        }
+    }
+}
+
+#[test]
+fn non_finite_inputs_do_not_poison_engine_state() {
+    let mut engine = Engine::new(RATE, Settings::default());
+    engine.pedal(f32::NAN);
+    engine.pedal(f32::INFINITY);
+    engine.pitch_bend(f32::NAN);
+    engine.note_on(note(60), f32::NAN, |_| {});
+    engine.set_note_tuning(note(60), f32::NAN);
+    engine.set_note_volume(note(60), f32::NAN);
+    engine.set_note_volume(note(60), f32::INFINITY);
+    let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+    engine.render(&mut l, &mut r, |_| {});
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()), "NaN/Inf leaked into audio output");
+    engine.note_off(note(60), f32::NAN);
+    engine.pedal(0.0);
+    for _ in 0..2000 {
+        engine.render(&mut l, &mut r, |_| {});
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+        if engine.quiet() {
+            break;
+        }
+    }
+    assert!(engine.quiet(), "engine failed to return to quiet after non-finite inputs");
+}

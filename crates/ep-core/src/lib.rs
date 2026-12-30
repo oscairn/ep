@@ -285,7 +285,7 @@ impl Engine {
         let s = &self.settings;
         let clavinet_pickup = if s.clavinet_pickup != ClavinetPickup::Cb { s.clavinet_pickup } else { model.clavinet.pickup };
         let clavinet_mute = (model.clavinet.mute + s.clavinet_mute).clamp(0.0, 1.0);
-        let vel_clamped = velocity.clamp(0.0, 1.0);
+        let vel_clamped = if velocity.is_finite() { velocity.clamp(0.0, 1.0) } else { 0.0 };
         let strike = Strike {
             velocity: libm::powf(vel_clamped, 2.4 * s.velocity),
             hardness: s.hardness,
@@ -439,6 +439,9 @@ impl Engine {
 
     /// The sustain pedal (CC 64), 0 to 1. Between, the dampers rest lightly; pressed again, it catches what still sounds.
     pub fn pedal(&mut self, position: f32) {
+        if !position.is_finite() {
+            return;
+        }
         let lift = ((position - 0.3) / 0.4).clamp(0.0, 1.0);
         let mut energy = 0.0f32;
         for v in self.voices.iter().filter(|v| v.state == State::Sounding && !v.held && !v.sostenuto) {
@@ -472,11 +475,16 @@ impl Engine {
 
     /// Normalized pitch wheel position: -1 to +1.
     pub fn pitch_bend(&mut self, bend: f32) {
-        self.pitch_bend = bend.clamp(-1.0, 1.0);
+        if bend.is_finite() {
+            self.pitch_bend = bend.clamp(-1.0, 1.0);
+        }
     }
 
     /// Per-note tuning offset in semitones (`CLAP_NOTE_EXPRESSION_TUNING`).
     pub fn set_note_tuning(&mut self, note: Note, semitones: f32) {
+        if !semitones.is_finite() {
+            return;
+        }
         let semitones = semitones.clamp(-120.0, 120.0);
         for v in self.voices.iter_mut().filter(|v| v.state != State::Free && v.note.matches(&note)) {
             v.note_tuning = semitones;
@@ -485,6 +493,9 @@ impl Engine {
 
     /// Per-note linear gain (`CLAP_NOTE_EXPRESSION_VOLUME`).
     pub fn set_note_volume(&mut self, note: Note, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let volume = volume.clamp(0.0, 4.0);
         for v in self.voices.iter_mut().filter(|v| v.state != State::Free && v.note.matches(&note)) {
             v.volume_target = volume;
@@ -515,13 +526,19 @@ impl Engine {
 
     /// Renders into both sides, replacing what they hold. `ended` is given each note that is over.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(Note)) {
+        let len = left.len().min(right.len());
+        left[len..].fill(0.0);
+        right[len..].fill(0.0);
+        if len == 0 {
+            return;
+        }
         self.limit(self.effective_polyphony());
         let active_model = self.model();
         let thump = active_model.thump;
         let attack = active_model.attack;
         let damp_rate = libm::powf(4.0, 1.0 - 2.0 * self.settings.damper);
         let bend_semitones = self.pitch_bend * self.settings.pitch_bend_range;
-        for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+        for (left, right) in left[..len].chunks_mut(CHUNK).zip(right[..len].chunks_mut(CHUNK)) {
             if self.quiet() {
                 left.fill(0.0);
                 right.fill(0.0);

@@ -69,6 +69,9 @@ fn warm_biased(x: f32, bias: f32) -> f32 {
 
 /// What gets past the limiter before it has caught up, bent smoothly from the ceiling toward 1, which it never reaches.
 fn bound(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     let size = fabsf(x);
     if size <= CEILING {
         return x;
@@ -168,6 +171,9 @@ impl Preamp {
     #[allow(clippy::too_many_arguments)]
     pub fn run(&mut self, bus_l: &mut [f32], bus_r: &mut [f32], noise: &[f32], voicing: PreampVoicing, s: &Settings, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
+        if n == 0 {
+            return;
+        }
         let width = if voicing.tremolo_stereo { -1.0 } else { 1.0 };
         let to = [s.drive, gain(s.bass) - 1.0, gain(s.treble) - 1.0, gain(s.level), s.tremolo_depth, width];
         // A setting nears its new value with a time constant of 10 ms, in straight lines a run long.
@@ -176,7 +182,8 @@ impl Preamp {
         for (now, to) in self.now.iter_mut().zip(to) {
             *now += (to - *now) * near;
         }
-        self.turn += s.tremolo_rate * n as f32 / self.rate;
+        let tremolo_rate = if s.tremolo_rate.is_finite() { s.tremolo_rate.max(0.0) } else { 0.0 };
+        self.turn += tremolo_rate * n as f32 / self.rate;
         self.turn -= self.turn as u32 as f32;
         let [_, _, _, level, depth, _] = self.now;
         let mut sides = self.sides;
