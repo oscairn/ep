@@ -18,6 +18,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.5.0`: `oscairn/samplepack` disk streaming and CC 123 sustain release fix (same CLAP state format as `0.4.0`).
 - `0.5.1`: per-sample streaming, configurable 64-ring pool, and ring-aware voice stealing (same CLAP state format as `0.4.0`).
 - `0.5.2`: `oscairn/samplepack@ff5e3888` `OSCAIRN_MAX_STREAM_RINGS=0` uncapped ring pool (same CLAP state format as `0.4.0`).
+- `0.5.3`: deep audit pass 1 RT/state/edge-SR hardening and `oscairn/samplepack@97a69d1` (same CLAP state format as `0.4.0`).
 
 ## The files
 
