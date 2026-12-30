@@ -11,12 +11,21 @@ export component EpOverview inherits OscairnWidget {
     in property <[string]> texts;
     in property <[int]> steps;
     in property <int> focused: -1;
+    pure function st(px: length, py: length, pw: length, ph: length, l: string, i: int) -> Stop {
+        {
+            x: root.width > 1px ? max(0.0, min(0.999, px / root.width)) : 0.0,
+            y: root.height > 1px ? max(0.0, min(0.999, py / root.height)) : 0.0,
+            w: root.width > 1px ? max(0.001, min(1.0 - max(0.0, min(0.999, px / root.width)), pw / root.width)) : 1.0,
+            h: root.height > 1px ? max(0.001, min(1.0 - max(0.0, min(0.999, py / root.height)), ph / root.height)) : 1.0,
+            label: l, kind: "value", index: i
+        }
+    }
     out property <[Stop]> stops: [
-        { x: 0.01, y: 0.06, w: 0.28, h: 0.44, label: "Bell", kind: "value", index: 1 },
-        { x: 0.01, y: 0.50, w: 0.28, h: 0.44, label: "Pickup Distance", kind: "value", index: 4 },
-        { x: 0.31, y: 0.06, w: 0.29, h: 0.88, label: "Drive", kind: "value", index: 10 },
-        { x: 0.62, y: 0.06, w: 0.21, h: 0.88, label: "Tremolo Depth", kind: "value", index: 14 },
-        { x: 0.85, y: 0.06, w: 0.14, h: 0.88, label: "Level", kind: "value", index: 18 }
+        st(x0, top, w0, bh * 0.5, "Bell", 1),
+        st(x0, top + bh * 0.5, w0, bh * 0.5, "Pickup Distance", 4),
+        st(x1, top, w1, bh, "Drive", 10),
+        st(x2, top, w2, bh, "Tremolo Depth", 14),
+        st(x3, top, w3, bh, "Level", 18)
     ];
     callback select(int); callback begin(int); callback set(int, float); callback end(int);
 
