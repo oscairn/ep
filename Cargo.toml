@@ -14,9 +14,9 @@ oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f4
 # The host's layout reader, for the tests only: supports layout v2, widgets, fallback lists, and item-picker.
 oscairn-layout = { git = "https://github.com/oscairn/oscairn", rev = "12b2b5c1f0eae09f01daf581b8a9f0983b6c5a4f" }
 # Sample storage, playback, and disk streaming from oscairn/samplepack.
-oscairn-sample-playback = { git = "https://github.com/oscairn/samplepack", rev = "97a69d1f402e7045b69034722a5fa5146f4b738d", default-features = false }
-oscairn-sample-io = { git = "https://github.com/oscairn/samplepack", rev = "97a69d1f402e7045b69034722a5fa5146f4b738d" }
-samplepack = { git = "https://github.com/oscairn/samplepack", rev = "97a69d1f402e7045b69034722a5fa5146f4b738d", default-features = false }
+oscairn-sample-playback = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6", default-features = false }
+oscairn-sample-io = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6" }
+samplepack = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
