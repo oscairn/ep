@@ -29,4 +29,4 @@ It is a model of the kind of instrument, not a copy of one: the hammer's push ha
 
 ## Models
 
-Other electric pianos install as library items and are chosen on the Tone page: [Models](models.md). This version reads modeled ones; hybrid and sampled ones are planned.
+Other electric pianos install as library items and are chosen on the Tone page: [Models](models.md). Modeled, hybrid, and sampled models are supported.

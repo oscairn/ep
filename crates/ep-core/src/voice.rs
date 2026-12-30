@@ -270,7 +270,7 @@ impl Voice {
         s: Strike,
         rate: f32,
     ) {
-        if self.use_modeled {
+        if self.use_modeled && self.groups > 0 {
             let hz = frequency(self.note.key);
             let key_f = f32::from(self.note.key);
             // A harder hammer and a faster one touch for less time, which is what brings the upper modes out. Never longer
@@ -284,7 +284,8 @@ impl Voice {
             // The first mode's answer to a half sine of n samples and area 1, so the level does not follow the contact time.
             let x = PI * hz * n as f32 / rate;
             let near = 1.0 - (2.0 * x / PI) * (2.0 * x / PI);
-            let answer = if fabsf(near) < 1e-2 { PI / 4.0 } else { cosf(x) / near };
+            let raw_answer = if fabsf(near) < 1e-2 { PI / 4.0 } else { cosf(x) / near };
+            let answer = if fabsf(raw_answer) < 0.1 { libm::copysignf(0.1, raw_answer) } else { raw_answer };
             let peak = s.velocity * step / 2.0 / answer;
             // The two samples before the first: the recurrence y = step * y1 - y2 then gives sin((i + 0.5) * step).
             self.push = [peak * sinf(-0.5 * step), peak * sinf(-1.5 * step)];

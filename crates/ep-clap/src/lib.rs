@@ -234,6 +234,7 @@ impl Plugin for Ep {
             }
             Event::Midi { data: [status, controller, value], .. } if status & 0xf0 == 0xb0 => {
                 let channel = core_note(Note { channel: i16::from(status & 0x0f), ..Note::ANY });
+                let value = value.min(127);
                 match controller {
                     64 => engine.pedal(f32::from(value) / 127.0),
                     66 => engine.sostenuto(value >= 64),
@@ -243,7 +244,7 @@ impl Plugin for Ep {
                         engine.sostenuto(false);
                         engine.pitch_bend(0.0);
                     }
-                    123 => {
+                    123..=127 => {
                         engine.pedal(0.0);
                         engine.sostenuto(false);
                         engine.note_off(channel, 0.0);
@@ -262,8 +263,10 @@ impl Plugin for Ep {
         let mut count = 0;
         if let Some([left, right]) = block.outputs::<2>(0) {
             engine.render(left, right, |n| {
-                over[count] = n;
-                count += 1;
+                if count < over.len() {
+                    over[count] = n;
+                    count += 1;
+                }
             });
         }
         if engine.take_stream_wake() {
@@ -296,12 +299,7 @@ impl Plugin for Ep {
         }
     }
     fn load(&mut self, _version: u32, body: &[u8], _params: &Params) -> Result<(), String> {
-        let item = if body.is_empty() {
-            None
-        } else {
-            let saved: SavedChoice = serde_json::from_slice(body).map_err(|e| format!("the state's model: {e}"))?;
-            (saved.picker == PICKER && saved.kind == item::TYPE).then_some(Item { id: saved.id, sha256: saved.sha256 })
-        };
+        let item = parse_state_body(body)?;
         self.shared.restore(item);
         Ok(())
     }
@@ -384,3 +382,51 @@ unsafe extern "C" fn get_factory(id: *const c_char) -> *const c_void {
 #[allow(non_upper_case_globals)]
 pub static clap_entry: clap_plugin_entry =
     clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(Factory::init), deinit: Some(Factory::deinit), get_factory: Some(get_factory) };
+
+fn parse_state_body(body: &[u8]) -> Result<Option<Item>, String> {
+    const MAX_STATE_BODY: usize = 4096;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    if body.len() > MAX_STATE_BODY {
+        return Err("the state's model choice is too large".into());
+    }
+    let saved: SavedChoice = serde_json::from_slice(body).map_err(|e| format!("the state's model: {e}"))?;
+    if saved.picker != PICKER || saved.kind != item::TYPE {
+        return Err("the state's model choice is for another picker or type".into());
+    }
+    if saved.id.is_empty() || saved.id.len() > 64 || saved.id.chars().any(char::is_control) {
+        return Err("the state's model id is invalid".into());
+    }
+    if saved.sha256.len() > 64 || saved.sha256.chars().any(char::is_control) {
+        return Err("the state's model hash is invalid".into());
+    }
+    Ok(Some(Item { id: saved.id, sha256: saved.sha256 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_state_body_rejects_wrong_picker_empty_id_control_chars_and_oversized_body() {
+        assert_eq!(parse_state_body(b""), Ok(None));
+        let good = format!(r#"{{"picker":"{PICKER}","type":"{}","id":"com.example.a","sha256":"abc"}}"#, item::TYPE);
+        assert_eq!(parse_state_body(good.as_bytes()), Ok(Some(Item { id: "com.example.a".into(), sha256: "abc".into() })));
+
+        let wrong_picker = format!(r#"{{"picker":"other","type":"{}","id":"com.example.a","sha256":"abc"}}"#, item::TYPE);
+        assert!(parse_state_body(wrong_picker.as_bytes()).is_err());
+
+        let wrong_type = format!(r#"{{"picker":"{PICKER}","type":"org.oscairn.other","id":"com.example.a","sha256":"abc"}}"#);
+        assert!(parse_state_body(wrong_type.as_bytes()).is_err());
+
+        let empty_id = format!(r#"{{"picker":"{PICKER}","type":"{}","id":"","sha256":"abc"}}"#, item::TYPE);
+        assert!(parse_state_body(empty_id.as_bytes()).is_err());
+
+        let ctrl_id = format!(r#"{{"picker":"{PICKER}","type":"{}","id":"bad\nid","sha256":"abc"}}"#, item::TYPE);
+        assert!(parse_state_body(ctrl_id.as_bytes()).is_err());
+
+        let huge = format!("{}{good}", " ".repeat(5000));
+        assert!(parse_state_body(huge.as_bytes()).is_err());
+    }
+}
