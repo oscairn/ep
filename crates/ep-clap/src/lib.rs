@@ -119,9 +119,21 @@ impl Ep {
             self.streamer = Some(streamer);
             engine.set_streams(Some(streams));
         }
-        if !engine.is_changing() {
+        if !self.shared.has_old() {
+            if let Some(old) = engine.retired() {
+                self.shared.give_back(old);
+                self.host.request_callback();
+            }
+        }
+        if !engine.is_changing() && !engine.has_retired() {
             if let Some(model) = self.shared.take() {
                 engine.set_loaded_model(model);
+                if !self.shared.has_old() {
+                    if let Some(old) = engine.retired() {
+                        self.shared.give_back(old);
+                        self.host.request_callback();
+                    }
+                }
             }
         }
         Some(engine)
@@ -277,9 +289,11 @@ impl Plugin for Ep {
         for n in &over[..count] {
             end(block, *n, frames);
         }
-        if let Some(old) = self.engine.as_deref_mut().and_then(Engine::retired) {
-            self.shared.give_back(old);
-            self.host.request_callback();
+        if !self.shared.has_old() {
+            if let Some(old) = self.engine.as_deref_mut().and_then(Engine::retired) {
+                self.shared.give_back(old);
+                self.host.request_callback();
+            }
         }
     }
     fn on_main_thread(&mut self) {
@@ -428,5 +442,75 @@ mod tests {
 
         let huge = format!("{}{good}", " ".repeat(5000));
         assert!(parse_state_body(huge.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rapid_model_swaps_do_not_drop_previous_model_on_audio_thread() {
+        use oscairn_ep_core::{LoadedModel, Model, SampleBank, SampleRegion, SourceKind};
+        use oscairn_sample_playback::SampleView;
+
+        let make_model = || -> (LoadedModel, Arc<Vec<i16>>) {
+            let view = SampleView::whole(&vec![1000i16; 256], 1, 48_000.0).unwrap();
+            let buf = view.buffers().next().unwrap().clone();
+            let region = SampleRegion {
+                key_lo: 0,
+                key_hi: 127,
+                vel_lo: 1,
+                vel_hi: 127,
+                root: 60,
+                transpose: 0,
+                tune_cents: 0.0,
+                gain: 1.0,
+                start: 0,
+                end: 0,
+                loop_start: 0,
+                loop_end: 0,
+                looped: false,
+                sample: 0,
+            };
+            let bank = SampleBank { samples: vec![view], regions: vec![region], level: 1.0 };
+            (LoadedModel { model: Model::built_in(Kind::Tine), source: SourceKind::Sampled, samples: Some(bank), voicing: None }, buf)
+        };
+
+        let (m0, buf0) = make_model();
+        let (m1, _buf1) = make_model();
+        let (m2, _buf2) = make_model();
+
+        let shared = Shared::starting();
+        let mut engine = Box::new(Engine::new(48_000.0, Settings::default()));
+        engine.set_loaded_model(Some(Box::new(m0)));
+        assert_eq!(Arc::strong_count(&buf0), 2);
+
+        unsafe extern "C" fn noop(_: *const clap_host) {}
+        let clap_host = clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: std::ptr::null_mut(),
+            name: c"test".as_ptr(),
+            vendor: c"".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"0".as_ptr(),
+            get_extension: None,
+            request_restart: Some(noop),
+            request_process: Some(noop),
+            request_callback: Some(noop),
+        };
+        // SAFETY: `Host` is a newtype around `*const clap_host`; `&clap_host` outlives `ep`.
+        let host: Host = unsafe { std::mem::transmute::<*const clap_host, Host>(&clap_host) };
+        let mut ep = Ep { host, engine: Some(engine), streamer: None, shared: shared.clone(), voice_limit: 0 };
+        let params = Params::new(Ep::PARAMS);
+
+        // Main thread stages m1; first audio-thread `current()` call (as in `Ep::event`) installs m1, retiring m0 into engine.
+        shared.stage_for_test(Some(m1));
+        assert!(ep.current(&params).is_some());
+        assert_eq!(Arc::strong_count(&buf0), 2, "m0 must not be dropped during first current()");
+
+        // Before `Ep::render` runs, main thread stages m2; second `current()` call must NOT overwrite engine.old and drop m0 on the audio thread!
+        shared.stage_for_test(Some(m2));
+        assert!(ep.current(&params).is_some());
+        assert_eq!(Arc::strong_count(&buf0), 2, "m0 must not be dropped on the audio thread before main-thread collect()");
+
+        // Once main thread collects retired models, m0 is freed off the audio thread.
+        shared.collect();
+        assert_eq!(Arc::strong_count(&buf0), 1, "m0 should be freed once main thread collects");
     }
 }

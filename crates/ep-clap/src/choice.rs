@@ -194,14 +194,29 @@ impl Shared {
         Some(Some(unsafe { Box::from_raw(p) }))
     }
 
+    /// [audio-thread] True while a previously retired model is still waiting for main-thread collection.
+    pub fn has_old(&self) -> bool {
+        !self.old.load(Acquire).is_null()
+    }
+
     /// [audio-thread] Hands back a replaced model for the main thread to drop.
     pub fn give_back(&self, model: Box<LoadedModel>) {
+        debug_assert!(self.old.load(Acquire).is_null());
         self.old.store(Box::into_raw(model), Release);
     }
 
     /// [main-thread] Frees any model returned by the audio thread.
     pub fn collect(&self) {
         free_model(self.old.swap(null_mut(), AcqRel));
+    }
+
+    #[cfg(test)]
+    pub fn stage_for_test(&self, model: Option<LoadedModel>) {
+        let next = match model {
+            Some(m) => Box::into_raw(Box::new(m)),
+            None => revert_ptr(),
+        };
+        free_model(self.next.swap(next, AcqRel));
     }
 
     /// [main-thread] The chosen model, for an engine that starts.
@@ -365,6 +380,9 @@ unsafe fn given<'a>(p: *const clap_plugin) -> &'a Given {
 }
 
 unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
+    if p.is_null() {
+        return false;
+    }
     // SAFETY: the host passes back our plugin, as in every function below.
     let g = unsafe { given(p) };
     STARTING.set(&g.shared);
@@ -375,6 +393,9 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
+    if p.is_null() {
+        return;
+    }
     // SAFETY: made by `give`, destroyed once.
     let g = unsafe { Box::from_raw(p.cast_mut().cast::<Given>()) };
     // SAFETY: as init.
@@ -386,6 +407,9 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 }
 
 unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
+    if p.is_null() {
+        return null();
+    }
     // SAFETY: the host's terminated id.
     if !id.is_null() && unsafe { CStr::from_ptr(id) } == sys::ids::OSCAIRN_EXT_ITEM_CHOICE {
         return std::ptr::from_ref(&ITEM_CHOICE).cast();
@@ -418,6 +442,10 @@ unsafe extern "C" fn set_item(
 ) -> bool {
     // SAFETY: the host's strings, item and buffer, on the main thread.
     unsafe {
+        if p.is_null() {
+            write(message, capacity as usize, "null plugin");
+            return false;
+        }
         let g = given(p);
         let chosen = if !is(picker, PICKER) || !is(kind, item::TYPE) { Err("this plugin has no such picker".to_owned()) } else { choose(g, item.as_ref()) };
         match chosen {
@@ -456,6 +484,9 @@ fn choose(g: &Given, item: Option<&sys::oscairn_item>) -> Result<Choice, String>
 }
 
 unsafe extern "C" fn get_item(p: *const clap_plugin, picker: *const c_char, id: *mut c_char, sha256: *mut c_char) -> bool {
+    if p.is_null() {
+        return false;
+    }
     // SAFETY: the host's strings, and two buffers of 65 bytes, on the main thread.
     unsafe {
         let Some(item) = is(picker, PICKER).then(|| given(p).shared.item()).flatten() else { return false };
