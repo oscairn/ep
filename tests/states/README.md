@@ -20,6 +20,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.5.2`: `oscairn/samplepack@ff5e3888` `OSCAIRN_MAX_STREAM_RINGS=0` uncapped ring pool (same CLAP state format as `0.4.0`).
 - `0.5.3`: deep audit pass 1 RT/state/edge-SR hardening and `oscairn/samplepack@97a69d1` (same CLAP state format as `0.4.0`).
 - `0.5.4`: deep audit pass 2 hardening and `oscairn/samplepack@d18e3b8` (same CLAP state format as `0.4.0`).
+- `0.5.5`: widget focus stop geometry fixes (same CLAP state format as `0.4.0`).
 
 ## The files
 
