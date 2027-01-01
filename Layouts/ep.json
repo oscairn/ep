@@ -178,6 +178,7 @@
      "element": "list",
      "label": "Clavinet Pickup",
      "parameter": { "id": 19 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 8, "y": 0, "w": 4, "h": 1 }
     }
    ]
@@ -202,6 +203,7 @@
      "element": "knob",
      "label": "Mute Bar",
      "parameter": { "id": 20 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 8, "y": 0, "w": 4, "h": 2 }
     }
    ]
@@ -253,27 +255,31 @@
      "place": { "x": 6, "y": 3, "w": 6, "h": 1 }
     },
     {
-     "element": "list",
+     "element": "switch",
      "label": "Rocker Brilliant",
      "parameter": { "id": 21 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 0, "y": 4, "w": 3, "h": 1 }
     },
     {
-     "element": "list",
+     "element": "switch",
      "label": "Rocker Treble",
      "parameter": { "id": 22 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 3, "y": 4, "w": 3, "h": 1 }
     },
     {
-     "element": "list",
+     "element": "switch",
      "label": "Rocker Medium",
      "parameter": { "id": 23 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 6, "y": 4, "w": 3, "h": 1 }
     },
     {
-     "element": "list",
+     "element": "switch",
      "label": "Rocker Soft",
      "parameter": { "id": 24 },
+     "visible": { "parameter": { "id": 1 }, "value": 2 },
      "place": { "x": 9, "y": 4, "w": 3, "h": 1 }
     },
     {
