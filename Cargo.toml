@@ -10,9 +10,9 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 # The SDK, pinned to the commit of oscairn/oscairn that oscairn/effects uses.
-oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f49206656079f952cb52c6675ab9a90a" }
+oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "489b89d7946e503361d3499258d3b9bee93950cb" }
 # The host's layout reader, for the tests only: supports layout v2, widgets, fallback lists, and item-picker.
-oscairn-layout = { git = "https://github.com/oscairn/oscairn", rev = "12b2b5c1f0eae09f01daf581b8a9f0983b6c5a4f" }
+oscairn-layout = { git = "https://github.com/oscairn/oscairn", rev = "c84980e088910a79726b04766e68ef20544b55f1" }
 # Sample storage, playback, and disk streaming from oscairn/samplepack.
 oscairn-sample-playback = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6", default-features = false }
 oscairn-sample-io = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6" }
