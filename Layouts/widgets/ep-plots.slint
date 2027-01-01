@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Cabinet frequency response and optical tremolo waveform plots for EP widgets.
+
+export component CabPlot inherits Rectangle {
+    in property <int> cab; in property <float> bass; in property <float> treb; in property <float> drive;
+    in property <color> c-cab; in property <color> c-drv; in property <color> bg; in property <color> brd;
+    property <float> w: max(1, self.width / 1px);
+    property <float> h: max(1, self.height / 1px);
+    property <float> d: w / 96.0;
+    property <color> line-col: drive > 0.35 ? c-drv : c-cab;
+    property <color> fill-col: c-cab.with-alpha(0.18 + drive * 0.22);
+
+    pure function sr(x: float) -> float { return 0.5 * (x + Math.sqrt(x * x + 0.0025)); }
+
+    pure function f(i: float) -> float {
+        let u = i / 96.0;
+        let hp = cab == 0 ? 0.0 : (cab == 3 ? sr(0.22 - u) * 1.8 : sr(0.12 - u) * 1.6);
+        let lp = cab == 0 ? 0.0 : (cab == 3 ? sr(u - 0.62) * 1.3 : (cab == 1 ? sr(u - 0.72) * 1.3 : sr(u - 0.84) * 1.2));
+        let d1 = (u - 0.22) * 8.333333;
+        let body = cab == 1 ? 0.14 * Math.exp(-d1 * d1) : 0.0;
+        let d2 = (u - 0.48) * 7.142857;
+        let mid-g = cab == 1 ? -0.10 : (cab == 2 ? -0.18 : (cab == 3 ? 0.26 : 0.0));
+        let mid = mid-g == 0.0 ? 0.0 : mid-g * Math.exp(-d2 * d2);
+        let d3 = (u - 0.74) * 7.692308;
+        let pres-g = cab == 1 ? 0.09 : (cab == 2 ? 0.16 : (cab == 4 ? 0.22 : 0.0));
+        let pres = pres-g == 0.0 ? 0.0 : pres-g * Math.exp(-d3 * d3);
+        let bs = bass == 0.5 ? 0.0 : (bass - 0.5) * 0.44 / (1.0 + Math.exp((u - 0.28) * 9.0));
+        let tr = treb == 0.5 ? 0.0 : (treb - 0.5) * 0.44 / (1.0 + Math.exp((0.72 - u) * 9.0));
+        return h * (1.0 - max(0.06, min(0.94, 0.52 - hp - lp + body + mid + pres + bs + tr + drive * 0.08)));
+    }
+
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Rectangle { x: 0; y: parent.height * 0.48; width: parent.width; height: 1px; background: brd; }
+    Path {
+        width: 100%; height: 100%; fill: fill-col; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:h;}LineTo{x:0;y:f(0);}
+        LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}
+        LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
+        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}
+        LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:d*32;y:f(32);}
+        LineTo{x:d*33;y:f(33);}LineTo{x:d*34;y:f(34);}LineTo{x:d*35;y:f(35);}LineTo{x:d*36;y:f(36);}LineTo{x:d*37;y:f(37);}LineTo{x:d*38;y:f(38);}LineTo{x:d*39;y:f(39);}LineTo{x:d*40;y:f(40);}
+        LineTo{x:d*41;y:f(41);}LineTo{x:d*42;y:f(42);}LineTo{x:d*43;y:f(43);}LineTo{x:d*44;y:f(44);}LineTo{x:d*45;y:f(45);}LineTo{x:d*46;y:f(46);}LineTo{x:d*47;y:f(47);}LineTo{x:d*48;y:f(48);}
+        LineTo{x:d*49;y:f(49);}LineTo{x:d*50;y:f(50);}LineTo{x:d*51;y:f(51);}LineTo{x:d*52;y:f(52);}LineTo{x:d*53;y:f(53);}LineTo{x:d*54;y:f(54);}LineTo{x:d*55;y:f(55);}LineTo{x:d*56;y:f(56);}
+        LineTo{x:d*57;y:f(57);}LineTo{x:d*58;y:f(58);}LineTo{x:d*59;y:f(59);}LineTo{x:d*60;y:f(60);}LineTo{x:d*61;y:f(61);}LineTo{x:d*62;y:f(62);}LineTo{x:d*63;y:f(63);}LineTo{x:d*64;y:f(64);}
+        LineTo{x:d*65;y:f(65);}LineTo{x:d*66;y:f(66);}LineTo{x:d*67;y:f(67);}LineTo{x:d*68;y:f(68);}LineTo{x:d*69;y:f(69);}LineTo{x:d*70;y:f(70);}LineTo{x:d*71;y:f(71);}LineTo{x:d*72;y:f(72);}
+        LineTo{x:d*73;y:f(73);}LineTo{x:d*74;y:f(74);}LineTo{x:d*75;y:f(75);}LineTo{x:d*76;y:f(76);}LineTo{x:d*77;y:f(77);}LineTo{x:d*78;y:f(78);}LineTo{x:d*79;y:f(79);}LineTo{x:d*80;y:f(80);}
+        LineTo{x:d*81;y:f(81);}LineTo{x:d*82;y:f(82);}LineTo{x:d*83;y:f(83);}LineTo{x:d*84;y:f(84);}LineTo{x:d*85;y:f(85);}LineTo{x:d*86;y:f(86);}LineTo{x:d*87;y:f(87);}LineTo{x:d*88;y:f(88);}
+        LineTo{x:d*89;y:f(89);}LineTo{x:d*90;y:f(90);}LineTo{x:d*91;y:f(91);}LineTo{x:d*92;y:f(92);}LineTo{x:d*93;y:f(93);}LineTo{x:d*94;y:f(94);}LineTo{x:d*95;y:f(95);}LineTo{x:w;y:f(96);}
+        LineTo{x:w;y:h;}Close{}
+    }
+    Path {
+        width: 100%; height: 100%; stroke: line-col; stroke-width: 2px;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:f(0);}
+        LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}
+        LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
+        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}
+        LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:d*32;y:f(32);}
+        LineTo{x:d*33;y:f(33);}LineTo{x:d*34;y:f(34);}LineTo{x:d*35;y:f(35);}LineTo{x:d*36;y:f(36);}LineTo{x:d*37;y:f(37);}LineTo{x:d*38;y:f(38);}LineTo{x:d*39;y:f(39);}LineTo{x:d*40;y:f(40);}
+        LineTo{x:d*41;y:f(41);}LineTo{x:d*42;y:f(42);}LineTo{x:d*43;y:f(43);}LineTo{x:d*44;y:f(44);}LineTo{x:d*45;y:f(45);}LineTo{x:d*46;y:f(46);}LineTo{x:d*47;y:f(47);}LineTo{x:d*48;y:f(48);}
+        LineTo{x:d*49;y:f(49);}LineTo{x:d*50;y:f(50);}LineTo{x:d*51;y:f(51);}LineTo{x:d*52;y:f(52);}LineTo{x:d*53;y:f(53);}LineTo{x:d*54;y:f(54);}LineTo{x:d*55;y:f(55);}LineTo{x:d*56;y:f(56);}
+        LineTo{x:d*57;y:f(57);}LineTo{x:d*58;y:f(58);}LineTo{x:d*59;y:f(59);}LineTo{x:d*60;y:f(60);}LineTo{x:d*61;y:f(61);}LineTo{x:d*62;y:f(62);}LineTo{x:d*63;y:f(63);}LineTo{x:d*64;y:f(64);}
+        LineTo{x:d*65;y:f(65);}LineTo{x:d*66;y:f(66);}LineTo{x:d*67;y:f(67);}LineTo{x:d*68;y:f(68);}LineTo{x:d*69;y:f(69);}LineTo{x:d*70;y:f(70);}LineTo{x:d*71;y:f(71);}LineTo{x:d*72;y:f(72);}
+        LineTo{x:d*73;y:f(73);}LineTo{x:d*74;y:f(74);}LineTo{x:d*75;y:f(75);}LineTo{x:d*76;y:f(76);}LineTo{x:d*77;y:f(77);}LineTo{x:d*78;y:f(78);}LineTo{x:d*79;y:f(79);}LineTo{x:d*80;y:f(80);}
+        LineTo{x:d*81;y:f(81);}LineTo{x:d*82;y:f(82);}LineTo{x:d*83;y:f(83);}LineTo{x:d*84;y:f(84);}LineTo{x:d*85;y:f(85);}LineTo{x:d*86;y:f(86);}LineTo{x:d*87;y:f(87);}LineTo{x:d*88;y:f(88);}
+        LineTo{x:d*89;y:f(89);}LineTo{x:d*90;y:f(90);}LineTo{x:d*91;y:f(91);}LineTo{x:d*92;y:f(92);}LineTo{x:d*93;y:f(93);}LineTo{x:d*94;y:f(94);}LineTo{x:d*95;y:f(95);}LineTo{x:w;y:f(96);}
+    }
+}
+
+component TremWave {
+    in property <int> shape; in property <float> cyc; in property <float> dep; in property <float> phase;
+    in property <length> thick; in property <color> ink;
+    property <float> w: max(1, self.width / 1px); property <float> h: max(1, self.height / 1px);
+    property <float> d: w / 96.0;
+    property <float> y-hi: h * 0.14;
+    property <float> y-lo: h * (0.14 + dep * 0.72);
+    property <float> sq0: phase < 0.25 ? y-hi : y-lo;
+    property <float> sq1: phase < 0.25 ? y-lo : y-hi;
+    property <float> sq-end: Math.mod(Math.floor(cyc * 2.0), 2) == 0 ? sq0 : sq1;
+    property <float> tri-pk: shape == 1 ? 0.42 : 0.5;
+    property <bool> is-sq: shape == 4;
+    property <bool> is-tri: shape == 1 || shape == 3;
+
+    pure function sq-x(t: float) -> float { return w * max(0.0, min(1.0, t / cyc)); }
+    pure function sq-y(t: float, y-next: float) -> float { return t < cyc ? y-next : sq-end; }
+    pure function tri-u(t-raw: float) -> float { return max(0.0, min(1.0, t-raw / cyc)); }
+    pure function tri-y(u: float) -> float {
+        let t = u * cyc + phase;
+        let p = t - Math.floor(t);
+        let s = p < tri-pk ? p / tri-pk : (1.0 - p) / (1.0 - tri-pk);
+        return h * (0.14 + (1.0 - s) * dep * 0.72);
+    }
+    pure function sin-y(i: float) -> float {
+        let t = i / 96.0 * cyc + phase;
+        let p = t - Math.floor(t);
+        let s = 0.5 + 0.5 * Math.sin(p * 360deg);
+        return h * (0.14 + (1.0 - s) * dep * 0.72);
+    }
+
+    if is-sq: Path {
+        width: 100%; height: 100%; stroke: ink; stroke-width: thick;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:sq0;}
+        LineTo{x:sq-x(0.5);y:sq0;}LineTo{x:sq-x(0.5);y:sq-y(0.5,sq1);}
+        LineTo{x:sq-x(1.0);y:sq-y(0.5,sq1);}LineTo{x:sq-x(1.0);y:sq-y(1.0,sq0);}
+        LineTo{x:sq-x(1.5);y:sq-y(1.0,sq0);}LineTo{x:sq-x(1.5);y:sq-y(1.5,sq1);}
+        LineTo{x:sq-x(2.0);y:sq-y(1.5,sq1);}LineTo{x:sq-x(2.0);y:sq-y(2.0,sq0);}
+        LineTo{x:sq-x(2.5);y:sq-y(2.0,sq0);}LineTo{x:sq-x(2.5);y:sq-y(2.5,sq1);}
+        LineTo{x:w;y:sq-end;}
+    }
+    if is-tri: Path {
+        width: 100%; height: 100%; stroke: ink; stroke-width: thick;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:tri-y(0.0);}
+        LineTo{x:w*tri-u(tri-pk - phase);y:tri-y(tri-u(tri-pk - phase));}
+        LineTo{x:w*tri-u(1.0 - phase);y:tri-y(tri-u(1.0 - phase));}
+        LineTo{x:w*tri-u(1.0 + tri-pk - phase);y:tri-y(tri-u(1.0 + tri-pk - phase));}
+        LineTo{x:w*tri-u(2.0 - phase);y:tri-y(tri-u(2.0 - phase));}
+        LineTo{x:w*tri-u(2.0 + tri-pk - phase);y:tri-y(tri-u(2.0 + tri-pk - phase));}
+        LineTo{x:w*tri-u(3.0 - phase);y:tri-y(tri-u(3.0 - phase));}
+        LineTo{x:w*tri-u(3.0 + tri-pk - phase);y:tri-y(tri-u(3.0 + tri-pk - phase));}
+        LineTo{x:w;y:tri-y(1.0);}
+    }
+    if !is-sq && !is-tri: Path {
+        width: 100%; height: 100%; stroke: ink; stroke-width: thick;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo{x:0;y:sin-y(0);}
+        LineTo{x:d*1;y:sin-y(1);}LineTo{x:d*2;y:sin-y(2);}LineTo{x:d*3;y:sin-y(3);}LineTo{x:d*4;y:sin-y(4);}LineTo{x:d*5;y:sin-y(5);}LineTo{x:d*6;y:sin-y(6);}LineTo{x:d*7;y:sin-y(7);}LineTo{x:d*8;y:sin-y(8);}
+        LineTo{x:d*9;y:sin-y(9);}LineTo{x:d*10;y:sin-y(10);}LineTo{x:d*11;y:sin-y(11);}LineTo{x:d*12;y:sin-y(12);}LineTo{x:d*13;y:sin-y(13);}LineTo{x:d*14;y:sin-y(14);}LineTo{x:d*15;y:sin-y(15);}LineTo{x:d*16;y:sin-y(16);}
+        LineTo{x:d*17;y:sin-y(17);}LineTo{x:d*18;y:sin-y(18);}LineTo{x:d*19;y:sin-y(19);}LineTo{x:d*20;y:sin-y(20);}LineTo{x:d*21;y:sin-y(21);}LineTo{x:d*22;y:sin-y(22);}LineTo{x:d*23;y:sin-y(23);}LineTo{x:d*24;y:sin-y(24);}
+        LineTo{x:d*25;y:sin-y(25);}LineTo{x:d*26;y:sin-y(26);}LineTo{x:d*27;y:sin-y(27);}LineTo{x:d*28;y:sin-y(28);}LineTo{x:d*29;y:sin-y(29);}LineTo{x:d*30;y:sin-y(30);}LineTo{x:d*31;y:sin-y(31);}LineTo{x:d*32;y:sin-y(32);}
+        LineTo{x:d*33;y:sin-y(33);}LineTo{x:d*34;y:sin-y(34);}LineTo{x:d*35;y:sin-y(35);}LineTo{x:d*36;y:sin-y(36);}LineTo{x:d*37;y:sin-y(37);}LineTo{x:d*38;y:sin-y(38);}LineTo{x:d*39;y:sin-y(39);}LineTo{x:d*40;y:sin-y(40);}
+        LineTo{x:d*41;y:sin-y(41);}LineTo{x:d*42;y:sin-y(42);}LineTo{x:d*43;y:sin-y(43);}LineTo{x:d*44;y:sin-y(44);}LineTo{x:d*45;y:sin-y(45);}LineTo{x:d*46;y:sin-y(46);}LineTo{x:d*47;y:sin-y(47);}LineTo{x:d*48;y:sin-y(48);}
+        LineTo{x:d*49;y:sin-y(49);}LineTo{x:d*50;y:sin-y(50);}LineTo{x:d*51;y:sin-y(51);}LineTo{x:d*52;y:sin-y(52);}LineTo{x:d*53;y:sin-y(53);}LineTo{x:d*54;y:sin-y(54);}LineTo{x:d*55;y:sin-y(55);}LineTo{x:d*56;y:sin-y(56);}
+        LineTo{x:d*57;y:sin-y(57);}LineTo{x:d*58;y:sin-y(58);}LineTo{x:d*59;y:sin-y(59);}LineTo{x:d*60;y:sin-y(60);}LineTo{x:d*61;y:sin-y(61);}LineTo{x:d*62;y:sin-y(62);}LineTo{x:d*63;y:sin-y(63);}LineTo{x:d*64;y:sin-y(64);}
+        LineTo{x:d*65;y:sin-y(65);}LineTo{x:d*66;y:sin-y(66);}LineTo{x:d*67;y:sin-y(67);}LineTo{x:d*68;y:sin-y(68);}LineTo{x:d*69;y:sin-y(69);}LineTo{x:d*70;y:sin-y(70);}LineTo{x:d*71;y:sin-y(71);}LineTo{x:d*72;y:sin-y(72);}
+        LineTo{x:d*73;y:sin-y(73);}LineTo{x:d*74;y:sin-y(74);}LineTo{x:d*75;y:sin-y(75);}LineTo{x:d*76;y:sin-y(76);}LineTo{x:d*77;y:sin-y(77);}LineTo{x:d*78;y:sin-y(78);}LineTo{x:d*79;y:sin-y(79);}LineTo{x:d*80;y:sin-y(80);}
+        LineTo{x:d*81;y:sin-y(81);}LineTo{x:d*82;y:sin-y(82);}LineTo{x:d*83;y:sin-y(83);}LineTo{x:d*84;y:sin-y(84);}LineTo{x:d*85;y:sin-y(85);}LineTo{x:d*86;y:sin-y(86);}LineTo{x:d*87;y:sin-y(87);}LineTo{x:d*88;y:sin-y(88);}
+        LineTo{x:d*89;y:sin-y(89);}LineTo{x:d*90;y:sin-y(90);}LineTo{x:d*91;y:sin-y(91);}LineTo{x:d*92;y:sin-y(92);}LineTo{x:d*93;y:sin-y(93);}LineTo{x:d*94;y:sin-y(94);}LineTo{x:d*95;y:sin-y(95);}LineTo{x:w;y:sin-y(96);}
+    }
+}
+
+export component TremPlot inherits Rectangle {
+    in property <int> shape; in property <float> depth; in property <float> rate; in property <bool> stereo;
+    in property <string> label; in property <length> fs; in property <length> stroke;
+    in property <color> c1; in property <color> c2; in property <color> bg; in property <color> brd; in property <color> muted;
+    property <float> cyc: 1.2 + rate * 1.4; property <float> dep: max(0.08, depth);
+    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+    Rectangle { x: 0; y: parent.height * 0.5; width: parent.width; height: 1px; background: brd; }
+    if stereo: TremWave { width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.5; thick: 1.5px; ink: c2.with-alpha(0.75); }
+    TremWave { width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.0; thick: stroke; ink: c1; }
+    Text { x: 4px; y: parent.height - fs - 4px; width: parent.width - 8px; height: fs + 3px; text: label; color: muted; font-size: fs; horizontal-alignment: right; vertical-alignment: center; }
+}

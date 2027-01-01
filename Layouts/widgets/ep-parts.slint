@@ -4,7 +4,7 @@ export component Seg {
     in property <length> ax; in property <length> ay;
     in property <length> bx; in property <length> by;
     in property <length> thick; in property <color> ink;
-    property <length> pad: ceil(thick / 2px) * 1px;
+    property <length> pad: ceil(thick / 1px * 0.75) * 1px;
     property <length> miny: min(ay, by) - pad;
     property <length> w: max(1px, bx - ax + 2 * pad);
     property <length> h: max(1px, abs(by - ay) + 2 * pad);
@@ -12,7 +12,9 @@ export component Seg {
     x: ax - pad; y: miny; width: w; height: h;
     Rectangle { visible: flat; x: pad; y: (ay + by) / 2 - miny - thick / 2; width: max(1px, bx - ax); height: thick; background: ink; }
     Path {
-        visible: !flat; width: w; height: h; stroke: ink; stroke-width: thick; fit: preserve;
+        visible: !flat; width: w; height: h; stroke: ink; stroke-width: thick;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w / 1px; viewbox-height: h / 1px;
         MoveTo { x: pad / 1px; y: (ay - miny) / 1px; }
         LineTo { x: (bx - ax + pad) / 1px; y: (by - miny) / 1px; }
     }
@@ -24,7 +26,7 @@ export component Arrow {
     Rectangle { x: 0; y: 3px; width: max(1px, parent.width - 4px); height: 2px; background: ink; }
     Path {
         x: max(0px, parent.width - 6px); y: 0; width: 6px; height: 8px; fill: ink;
-        viewbox-width: 6; viewbox-height: 8;
+        fit: preserve; viewbox-x: 0; viewbox-y: 0; viewbox-width: 6; viewbox-height: 8;
         MoveTo { x: 0; y: 1; } LineTo { x: 6; y: 4; } LineTo { x: 0; y: 7; } Close {}
     }
 }
@@ -33,14 +35,27 @@ export component Drag {
     in property <float> val;
     callback hit(); callback moved-to(float); callback done();
     property <float> v0;
+    property <bool> dragging: false;
     width: 100%; height: 100%;
     TouchArea {
         width: 100%; height: 100%;
         pointer-event(e) => {
-            if (e.kind == PointerEventKind.down) { v0 = root.val; root.hit(); }
-            else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.done(); }
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                v0 = root.val; dragging = true; root.hit();
+            } else if (dragging && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel)) {
+                dragging = false; root.done();
+            }
         }
-        moved => { root.moved-to(max(0, min(1, v0 + (self.mouse-x - self.pressed-x) / max(36px, parent.width)))); }
+        moved => {
+            if (self.pressed && dragging) {
+                let dx = self.mouse-x - self.pressed-x;
+                let dy = self.pressed-y - self.mouse-y;
+                let delta = abs(dx) >= abs(dy)
+                    ? dx / max(36px, parent.width)
+                    : dy / max(36px, parent.height);
+                root.moved-to(max(0, min(1, v0 + delta)));
+            }
+        }
     }
 }
 
@@ -71,9 +86,11 @@ export component RockerPill inherits Rectangle {
     in property <color> on-bg; in property <color> on-fg;
     in property <color> off-bg; in property <color> off-fg; in property <color> brd;
     in property <length> fs;
+    callback toggled();
     background: active ? on-bg : off-bg; border-radius: 2px; border-width: 1px;
     border-color: active ? on-fg.with-alpha(0.7) : brd;
     Text { width: 100%; height: 100%; text: root.label; color: active ? on-fg : off-fg; font-size: root.fs; font-weight: active ? 700 : 500; horizontal-alignment: center; vertical-alignment: center; }
+    TouchArea { width: 100%; height: 100%; clicked => { root.toggled(); } }
 }
 
 export component ResPlot inherits Rectangle {
@@ -101,97 +118,35 @@ export component ResPlot inherits Rectangle {
     Rectangle { visible: is-clav; x: parent.width * 0.76; y: 3px; width: 10px; height: max(4px, (root.mid - 3px) * mute); border-radius: 2px; background: c-warn.with-alpha(0.75); }
 }
 
-export component CabPlot inherits Rectangle {
-    in property <int> cab; in property <float> bass; in property <float> treb; in property <float> drive;
-    in property <color> c-cab; in property <color> c-drv; in property <color> bg; in property <color> brd;
-    property <float> w: max(1, self.width / 1px);
-    property <float> h: max(1, self.height / 1px);
-    property <float> d: w / 32.0;
-    property <color> line-col: drive > 0.35 ? c-drv : c-cab;
-    property <color> fill-col: c-cab.with-alpha(0.18 + drive * 0.22);
-
-    pure function sr(x: float) -> float { return 0.5 * (x + Math.sqrt(x * x + 0.0025)); }
-
-    pure function f(i: float) -> float {
-        let u = i / 32.0;
-        let hp = cab == 0 ? 0.0 : (cab == 3 ? sr(0.22 - u) * 1.8 : sr(0.12 - u) * 1.6);
-        let lp = cab == 0 ? 0.0 : (cab == 3 ? sr(u - 0.62) * 1.3 : (cab == 1 ? sr(u - 0.72) * 1.3 : sr(u - 0.84) * 1.2));
-        let body = cab == 1 ? 0.14 * Math.exp(-Math.pow((u - 0.22) / 0.12, 2)) : 0.0;
-        let mid = (cab == 1 ? -0.10 : (cab == 2 ? -0.18 : (cab == 3 ? 0.26 : 0.0))) * Math.exp(-Math.pow((u - 0.48) / 0.14, 2));
-        let pres = (cab == 1 ? 0.09 : (cab == 2 ? 0.16 : (cab == 4 ? 0.22 : 0.0))) * Math.exp(-Math.pow((u - 0.74) / 0.13, 2));
-        let bs = (bass - 0.5) * 0.44 / (1.0 + Math.exp((u - 0.28) * 9.0));
-        let tr = (treb - 0.5) * 0.44 / (1.0 + Math.exp((0.72 - u) * 9.0));
-        return h * (1.0 - max(0.06, min(0.94, 0.52 - hp - lp + body + mid + pres + bs + tr + drive * 0.08)));
-    }
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-    Rectangle { x: 0; y: parent.height * 0.48; width: parent.width; height: 1px; background: brd; }
-    Path {
-        width: 100%; height: 100%; fill: fill-col; viewbox-width: w; viewbox-height: h;
-        MoveTo{x:0;y:h;}LineTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
-        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:w;y:f(32);}LineTo{x:w;y:h;}Close{}
-    }
-    Path {
-        width: 100%; height: 100%; stroke: line-col; stroke-width: 2px; viewbox-width: w; viewbox-height: h;
-        MoveTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}
-        LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:w;y:f(32);}
-    }
-}
-
-component TremWave {
-    in property <int> shape; in property <float> cyc; in property <float> dep; in property <float> phase;
-    in property <length> thick; in property <color> ink;
-    property <float> w: max(1, self.width / 1px); property <float> h: max(1, self.height / 1px); property <float> d: w / 40.0;
-
-    pure function f(i: float) -> float {
-        let t = i / 40.0 * cyc + phase;
-        let p = t - Math.floor(t);
-        let s = shape == 4 ? (Math.sin(p * 360deg) >= 0 ? 1.0 : 0.0)
-              : (shape == 3 ? (p < 0.5 ? 2.0 * p : 2.0 * (1.0 - p))
-              : (shape == 1 ? (p < 0.42 ? p / 0.42 : (1.0 - p) / 0.58)
-              : (0.5 + 0.5 * Math.sin(p * 360deg))));
-        return h * (0.14 + (1.0 - s) * dep * 0.72);
-    }
-
-    Path {
-        width: 100%; height: 100%; stroke: ink; stroke-width: thick; viewbox-width: w; viewbox-height: h;
-        MoveTo{x:0;y:f(0);}LineTo{x:d*1;y:f(1);}LineTo{x:d*2;y:f(2);}LineTo{x:d*3;y:f(3);}LineTo{x:d*4;y:f(4);}LineTo{x:d*5;y:f(5);}LineTo{x:d*6;y:f(6);}LineTo{x:d*7;y:f(7);}LineTo{x:d*8;y:f(8);}LineTo{x:d*9;y:f(9);}LineTo{x:d*10;y:f(10);}LineTo{x:d*11;y:f(11);}LineTo{x:d*12;y:f(12);}LineTo{x:d*13;y:f(13);}LineTo{x:d*14;y:f(14);}LineTo{x:d*15;y:f(15);}LineTo{x:d*16;y:f(16);}LineTo{x:d*17;y:f(17);}LineTo{x:d*18;y:f(18);}LineTo{x:d*19;y:f(19);}LineTo{x:d*20;y:f(20);}
-        LineTo{x:d*21;y:f(21);}LineTo{x:d*22;y:f(22);}LineTo{x:d*23;y:f(23);}LineTo{x:d*24;y:f(24);}LineTo{x:d*25;y:f(25);}LineTo{x:d*26;y:f(26);}LineTo{x:d*27;y:f(27);}LineTo{x:d*28;y:f(28);}LineTo{x:d*29;y:f(29);}LineTo{x:d*30;y:f(30);}LineTo{x:d*31;y:f(31);}LineTo{x:d*32;y:f(32);}LineTo{x:d*33;y:f(33);}LineTo{x:d*34;y:f(34);}LineTo{x:d*35;y:f(35);}LineTo{x:d*36;y:f(36);}LineTo{x:d*37;y:f(37);}LineTo{x:d*38;y:f(38);}LineTo{x:d*39;y:f(39);}LineTo{x:w;y:f(40);}
-    }
-}
-
-export component TremPlot inherits Rectangle {
-    in property <int> shape; in property <float> depth; in property <float> rate; in property <bool> stereo;
-    in property <string> label; in property <length> fs; in property <length> stroke;
-    in property <color> c1; in property <color> c2; in property <color> bg; in property <color> brd; in property <color> muted;
-    property <float> cyc: 1.2 + rate * 1.4; property <float> dep: max(0.08, depth);
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-    Rectangle { x: 0; y: parent.height * 0.5; width: parent.width; height: 1px; background: brd; }
-    TremWave { visible: stereo; width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.5; thick: 1.5px; ink: c2.with-alpha(0.75); }
-    TremWave { width: 100%; height: 100%; shape: shape; cyc: cyc; dep: dep; phase: 0.0; thick: stroke; ink: c1; }
-    Text { x: 4px; y: parent.height - fs - 4px; width: parent.width - 8px; height: fs + 3px; text: label; color: muted; font-size: fs; horizontal-alignment: right; vertical-alignment: center; }
-}
-
 export component EnvPlot inherits Rectangle {
     in property <float> decay; in property <float> damp; in property <float> noise;
     in property <length> stroke; in property <color> c-out; in property <color> c-noise; in property <color> bg; in property <color> brd;
+    property <float> w: max(1, self.width / 1px);
+    property <float> h: max(1, self.height / 1px);
     property <length> k1: self.width * (0.34 + decay * 0.34);
     property <length> r1: min(self.width - 3px, k1 + self.width * (0.08 + (1.0 - damp) * 0.24));
     property <length> n-h: 3px + noise * (self.height * 0.26);
     background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-    Seg { ax: 3px; ay: parent.height - 3px; bx: 7px; by: 5px; thick: stroke; ink: c-out; }
-    Seg { ax: 7px; ay: 5px; bx: k1; by: parent.height * (0.58 - decay * 0.28); thick: stroke; ink: c-out; }
-    Seg { ax: k1; ay: parent.height * (0.58 - decay * 0.28); bx: r1; by: parent.height - 3px; thick: stroke; ink: c-out; }
+    Path {
+        width: 100%; height: 100%; stroke: c-out; stroke-width: stroke;
+        stroke-line-join: round; stroke-line-cap: round; fit: preserve;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: w; viewbox-height: h;
+        MoveTo { x: 3; y: h - 3; }
+        LineTo { x: 7; y: 5; }
+        LineTo { x: k1 / 1px; y: h * (0.58 - decay * 0.28); }
+        LineTo { x: r1 / 1px; y: h - 3; }
+    }
     Rectangle { visible: noise > 0.02; x: k1 - 1px; y: parent.height - n-h - 2px; width: 2px; height: n-h; background: c-noise.with-alpha(0.8); }
 }
 
 export component RockerRow inherits Rectangle {
     in property <bool> bri; in property <bool> trb; in property <bool> med; in property <bool> sft;
     in property <color> accent; in property <color> bg; in property <color> muted; in property <color> brd; in property <length> fs;
+    callback toggle-bri(); callback toggle-trb(); callback toggle-med(); callback toggle-sft();
     property <length> rw: (self.width - 9px) / 4;
     property <color> onb: accent.with-alpha(0.24); property <color> off: muted.with-alpha(0.65);
-    RockerPill { x: 0; y: 0; width: rw; height: 100%; label: "BRI"; active: bri; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
-    RockerPill { x: rw + 3px; y: 0; width: rw; height: 100%; label: "TRB"; active: trb; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
-    RockerPill { x: 2 * (rw + 3px); y: 0; width: rw; height: 100%; label: "MED"; active: med; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
-    RockerPill { x: 3 * (rw + 3px); y: 0; width: rw; height: 100%; label: "SFT"; active: sft; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; }
+    RockerPill { x: 0; y: 0; width: rw; height: 100%; label: "BRI"; active: bri; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; toggled => { root.toggle-bri(); } }
+    RockerPill { x: rw + 3px; y: 0; width: rw; height: 100%; label: "TRB"; active: trb; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; toggled => { root.toggle-trb(); } }
+    RockerPill { x: 2 * (rw + 3px); y: 0; width: rw; height: 100%; label: "MED"; active: med; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; toggled => { root.toggle-med(); } }
+    RockerPill { x: 3 * (rw + 3px); y: 0; width: rw; height: 100%; label: "SFT"; active: sft; on-bg: onb; on-fg: accent; off-bg: bg; off-fg: off; brd: brd; fs: fs; toggled => { root.toggle-sft(); } }
 }
